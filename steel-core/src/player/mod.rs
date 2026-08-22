@@ -1846,6 +1846,14 @@ impl LivingEntity for Player {
         }
 
         let result = self.default_ai_step();
+        // Vanilla refreshes the cached movement speed here, right after
+        // `super.aiStep()`. Combat reads it back: the sweep attack only fires
+        // below 2.5x this value.
+        self.set_speed(
+            self.attributes()
+                .lock()
+                .required_value(vanilla_attributes::MOVEMENT_SPEED) as f32,
+        );
         self.set_y_head_rot(self.rotation().0);
         result
     }

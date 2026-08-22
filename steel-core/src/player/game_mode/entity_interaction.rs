@@ -8,6 +8,13 @@ use super::{
     vanilla_damage_types, vanilla_entities,
 };
 
+use steel_protocol::packets::game::{AnimateAction, CAnimate};
+use steel_registry::particle_type::ParticleData;
+use steel_registry::vanilla_item_tags::ItemTag;
+use steel_registry::{
+    sound_events, vanilla_custom_stats, vanilla_mob_effects, vanilla_particle_types,
+};
+
 const fn sound_holder_ref(holder: &SoundEventHolder) -> Option<SoundEventRef> {
     match holder {
         SoundEventHolder::Registry(sound) => Some(*sound),
@@ -327,10 +334,15 @@ impl Player {
         );
         let enchanted_damage =
             enchantment_helper::modify_damage(&attacking_item, &enchantment_context, base_damage);
+        // TODO: Vanilla skips both scalings while the player is actively using the
+        // item in this very slot; wire that in once the used-item slot is queryable here.
         let attack_strength_scale = self.attack_strength_scale(0.5);
         let magic_boost = attack_strength_scale * (enchanted_damage - base_damage);
         let base_damage = base_damage * Self::base_damage_scale_factor(attack_strength_scale);
         let damage = base_damage + magic_boost;
+        let old_health = entity
+            .as_living_entity()
+            .map_or(0.0, LivingEntity::get_health);
         let old_movement = entity.velocity();
         let mut affected = deals_knockback;
         let damage_dealt = deals_damage
@@ -339,9 +351,17 @@ impl Player {
                 .is_some_and(|world| entity.hurt(&world, &damage_source, damage));
         affected |= damage_dealt;
         if deals_knockback {
+            let attack_knockback = self
+                .attributes()
+                .lock()
+                .required_value(vanilla_attributes::ATTACK_KNOCKBACK);
+            // Vanilla applies these as two separate impulses. Each one halves the
+            // target's velocity before adding its own delta, so summing the two
+            // powers into a single call would land the target somewhere else.
+            self.cause_extra_knockback(entity, 0.4, old_movement);
             self.cause_extra_knockback(
                 entity,
-                0.4 + Self::get_knockback(0.0, &attacking_item, &enchantment_context),
+                Self::get_knockback(attack_knockback, &attacking_item, &enchantment_context),
                 old_movement,
             );
         }
@@ -354,8 +374,10 @@ impl Player {
             return false;
         }
 
-        self.item_attack_interaction(entity, &damage_source, damage_dealt);
+        self.attack_visual_effects(entity, false, false, deals_damage, true, magic_boost);
         self.set_last_hurt_mob(Some(target));
+        self.item_attack_interaction(entity, &damage_source, damage_dealt);
+        self.damage_stats_and_hearts(entity, old_health);
         self.cause_food_exhaustion(0.1);
         true
     }
@@ -371,7 +393,234 @@ impl Player {
         !entity.attackable() || entity.skip_attack_interaction(self)
     }
 
-    /// Attacks an entity with the player's main-hand base damage.
+    /// Plays an attack sound through the level, like vanilla
+    /// `Player.playServerSideSound`: the attacker hears it too.
+    fn play_server_side_sound(&self, sound: SoundEventRef) {
+        self.get_world()
+            .play_sound_at(sound, self.sound_source(), self.position(), 1.0, 1.0, None);
+    }
+
+    /// Mirrors vanilla `Player.isMobilityRestricted`.
+    fn is_mobility_restricted(&self) -> bool {
+        self.has_mob_effect(vanilla_mob_effects::BLINDNESS)
+    }
+
+    /// Mirrors vanilla `Player.canCriticalAttack`.
+    fn can_critical_attack(&self, entity: &dyn Entity) -> bool {
+        self.fall_distance() > 0.0
+            && !self.on_ground()
+            && !self.on_climbable()
+            && !self.is_in_water()
+            && !self.is_mobility_restricted()
+            && !self.is_passenger()
+            && entity.as_living_entity().is_some()
+            && !self.is_sprinting()
+    }
+
+    /// Mirrors vanilla `Player.isSweepAttack`.
+    fn is_sweep_attack(
+        &self,
+        full_strength_attack: bool,
+        critical_attack: bool,
+        knockback_attack: bool,
+    ) -> bool {
+        if !full_strength_attack || critical_attack || knockback_attack || !self.on_ground() {
+            return false;
+        }
+
+        let movement = self.known_movement();
+        let approximate_speed_sq = movement.x.mul_add(movement.x, movement.z * movement.z);
+        let max_speed_for_sweep_attack = f64::from(self.living_base().speed()) * 2.5;
+        if approximate_speed_sq >= max_speed_for_sweep_attack * max_speed_for_sweep_attack {
+            return false;
+        }
+
+        self.inventory
+            .lock()
+            .get_item_in_hand(InteractionHand::MainHand)
+            .item()
+            .has_tag(&ItemTag::SWORDS)
+    }
+
+    /// Returns vanilla `Entity.getY(scale)` for another entity.
+    fn entity_y_at(entity: &dyn Entity, scale: f64) -> f64 {
+        f64::from(entity.base().dimensions().height).mul_add(scale, entity.position().y)
+    }
+
+    /// Sends an attack animation to everyone tracking the attacker and to the
+    /// attacker itself, like vanilla's `sendToTrackingPlayersAndSelf`.
+    fn send_attack_animation(&self, entity: &dyn Entity, action: AnimateAction) {
+        let packet = CAnimate::new(entity.id(), action);
+        self.get_world()
+            .broadcast_to_entity_trackers(self.id(), packet.clone(), None);
+        self.send_packet(packet);
+    }
+
+    /// Mirrors vanilla `ServerPlayer.crit`.
+    fn crit(&self, entity: &dyn Entity) {
+        self.send_attack_animation(entity, AnimateAction::CriticalHit);
+    }
+
+    /// Mirrors vanilla `ServerPlayer.magicCrit`.
+    fn magic_crit(&self, entity: &dyn Entity) {
+        self.send_attack_animation(entity, AnimateAction::MagicCriticalHit);
+    }
+
+    /// Mirrors vanilla `Player.doSweepAttack`.
+    ///
+    /// `base_damage` is the post-crit melee damage without the enchantment
+    /// boost, which is what vanilla feeds into the sweeping ratio.
+    fn do_sweep_attack(
+        &self,
+        target: &dyn Entity,
+        base_damage: f32,
+        damage_source: &DamageSource,
+        attack_strength_scale: f32,
+    ) {
+        self.play_server_side_sound(&sound_events::ENTITY_PLAYER_ATTACK_SWEEP);
+
+        let world = self.get_world();
+        let sweeping_damage_ratio =
+            self.attributes()
+                .lock()
+                .required_value(vanilla_attributes::SWEEPING_DAMAGE_RATIO) as f32;
+        let sweep_damage = sweeping_damage_ratio.mul_add(base_damage, 1.0);
+
+        let attacking_item = {
+            let inventory = self.inventory.lock();
+            let stack = inventory.get_item_in_hand(InteractionHand::MainHand);
+            stack.copy_with_count(stack.count())
+        };
+
+        let sweep_box = target.bounding_box().inflate_xyz(1.0, 0.25, 1.0);
+        let position = self.position();
+        let targets = world.get_entities_in_aabb_matching(&sweep_box, |nearby| {
+            let Some(nearby_living) = nearby.as_living_entity() else {
+                return false;
+            };
+            nearby.id() != self.id()
+                && nearby.id() != target.id()
+                && !self.is_allied_to(nearby)
+                && !nearby_living.is_marker_armor_stand()
+                && position.distance_squared(nearby.position()) < 9.0
+        });
+
+        let yaw_radians = self.rotation().0.to_radians();
+        let yaw_sin = f64::from(yaw_radians.sin());
+        let yaw_cos = f64::from(yaw_radians.cos());
+
+        for nearby in targets {
+            let Some(nearby_living) = nearby.as_living_entity() else {
+                continue;
+            };
+            let enchantment_context = EnchantmentDamageContext::new(
+                nearby.entity_type(),
+                Some(self.entity_type()),
+                Some(self.entity_type()),
+                damage_source,
+            );
+            let enchanted_damage = enchantment_helper::modify_damage(
+                &attacking_item,
+                &enchantment_context,
+                sweep_damage,
+            ) * attack_strength_scale;
+
+            if !nearby_living.hurt_server(&world, damage_source, enchanted_damage) {
+                continue;
+            }
+
+            nearby_living.knockback(0.4, yaw_sin, -yaw_cos);
+            let post_attack_context = EnchantmentPostAttackContext::new(
+                nearby.as_ref(),
+                Some(self),
+                Some(self),
+                damage_source,
+            );
+            enchantment_helper::do_post_attack_effects_with_item_source(
+                &world,
+                nearby.as_ref(),
+                &attacking_item,
+                &post_attack_context,
+            );
+        }
+
+        // Vanilla sends the sweep particle with a count of zero and the facing
+        // direction in the offset fields; the client reads that as the sweep plane.
+        world.send_particles(
+            ParticleData::simple(&vanilla_particle_types::SWEEP_ATTACK),
+            DVec3::new(
+                position.x - yaw_sin,
+                Self::entity_y_at(self, 0.5),
+                position.z + yaw_cos,
+            ),
+            0,
+            DVec3::new(-yaw_sin, 0.0, yaw_cos),
+            0.0,
+        );
+    }
+
+    /// Mirrors vanilla `Player.attackVisualEffects`.
+    ///
+    /// `stab_attack` stays a parameter because vanilla shares this method with
+    /// the piercing path, which suppresses the strong/weak sound like sweeps do.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "mirrors vanilla Player.attackVisualEffects, which the melee and piercing paths share"
+    )]
+    fn attack_visual_effects(
+        &self,
+        entity: &dyn Entity,
+        critical_attack: bool,
+        sweep_attack: bool,
+        full_strength_attack: bool,
+        stab_attack: bool,
+        magic_boost: f32,
+    ) {
+        if critical_attack {
+            self.play_server_side_sound(&sound_events::ENTITY_PLAYER_ATTACK_CRIT);
+            self.crit(entity);
+        }
+
+        if !critical_attack && !sweep_attack && !stab_attack {
+            self.play_server_side_sound(if full_strength_attack {
+                &sound_events::ENTITY_PLAYER_ATTACK_STRONG
+            } else {
+                &sound_events::ENTITY_PLAYER_ATTACK_WEAK
+            });
+        }
+
+        if magic_boost > 0.0 {
+            self.magic_crit(entity);
+        }
+    }
+
+    /// Mirrors vanilla `Player.damageStatsAndHearts`.
+    fn damage_stats_and_hearts(&self, entity: &dyn Entity, old_health: f32) {
+        let Some(living_target) = entity.as_living_entity() else {
+            return;
+        };
+
+        let actual_damage = old_health - living_target.get_health();
+        self.award_custom_stat_with_count(
+            &vanilla_custom_stats::DAMAGE_DEALT,
+            (actual_damage * 10.0).round() as i32,
+        );
+
+        if actual_damage <= 2.0 {
+            return;
+        }
+
+        let position = entity.position();
+        self.get_world().send_particles(
+            ParticleData::simple(&vanilla_particle_types::DAMAGE_INDICATOR),
+            DVec3::new(position.x, Self::entity_y_at(entity, 0.5), position.z),
+            (actual_damage * 0.5) as i32,
+            DVec3::new(0.1, 0.0, 0.1),
+            0.2,
+        );
+    }
+
+    /// Attacks an entity, mirroring vanilla `Player.attack`.
     ///
     /// Returns `true` if the target accepted damage.
     #[must_use]
@@ -408,35 +657,75 @@ impl Player {
             enchantment_helper::modify_damage(&attacking_item, &enchantment_context, attack_damage);
         let magic_boost = attack_strength_scale * (enchanted_damage - attack_damage);
         let mut base_damage = attack_damage * Self::base_damage_scale_factor(attack_strength_scale);
-        base_damage += ITEM_BEHAVIORS
-            .get_behavior(attacking_item.item())
-            .get_attack_damage_bonus(self, entity, base_damage, &damage_source);
-        let total_damage = base_damage + magic_boost;
-        let full_strength_attack = attack_strength_scale > 0.9;
-        let knockback_attack = self.is_sprinting() && full_strength_attack;
+
+        // Vanilla runs `onAttack` before the damage gate, so even a swing that
+        // deals nothing still spends the attack-strength cooldown.
         self.reset_attack_strength_ticker();
 
-        if total_damage <= 0.0 {
-            return false;
-        }
+        // TODO: Vanilla deflects redirectable projectiles here
+        // (`Player.deflectProjectile`) and skips the rest of the attack. Wire it
+        // in once projectile deflection is reachable from the attack path.
 
-        // TODO: Apply crits, sweep attacks, damage stats, and sounds.
-        let old_movement = entity.velocity();
-        let Some(target_world) = entity.level() else {
-            return false;
-        };
-        let was_hurt = entity.hurt(&target_world, &damage_source, total_damage);
-        if was_hurt {
-            self.set_last_hurt_mob(Some(target));
-            let sprint_knockback = if knockback_attack { 0.5 } else { 0.0 };
-            self.cause_extra_knockback(
-                entity,
-                Self::get_knockback(attack_knockback, &attacking_item, &enchantment_context)
-                    + sprint_knockback,
-                old_movement,
-            );
-            self.item_attack_interaction(entity, &damage_source, true);
-            self.cause_food_exhaustion(0.1);
+        let mut was_hurt = false;
+        if base_damage > 0.0 || magic_boost > 0.0 {
+            let full_strength_attack = attack_strength_scale > 0.9;
+            let knockback_attack = self.is_sprinting() && full_strength_attack;
+            if knockback_attack {
+                self.play_server_side_sound(&sound_events::ENTITY_PLAYER_ATTACK_KNOCKBACK);
+            }
+
+            base_damage += ITEM_BEHAVIORS
+                .get_behavior(attacking_item.item())
+                .get_attack_damage_bonus(self, entity, base_damage, &damage_source);
+
+            let critical_attack = full_strength_attack && self.can_critical_attack(entity);
+            if critical_attack {
+                base_damage *= 1.5;
+            }
+
+            let total_damage = base_damage + magic_boost;
+            let sweep_attack =
+                self.is_sweep_attack(full_strength_attack, critical_attack, knockback_attack);
+            let old_health = entity
+                .as_living_entity()
+                .map_or(0.0, LivingEntity::get_health);
+            let old_movement = entity.velocity();
+
+            if let Some(target_world) = entity.level() {
+                was_hurt = entity.hurt(&target_world, &damage_source, total_damage);
+            }
+
+            if was_hurt {
+                let sprint_knockback = if knockback_attack { 0.5 } else { 0.0 };
+                self.cause_extra_knockback(
+                    entity,
+                    Self::get_knockback(attack_knockback, &attacking_item, &enchantment_context)
+                        + sprint_knockback,
+                    old_movement,
+                );
+                if sweep_attack {
+                    self.do_sweep_attack(
+                        entity,
+                        base_damage,
+                        &damage_source,
+                        attack_strength_scale,
+                    );
+                }
+                self.attack_visual_effects(
+                    entity,
+                    critical_attack,
+                    sweep_attack,
+                    full_strength_attack,
+                    false,
+                    magic_boost,
+                );
+                self.set_last_hurt_mob(Some(target));
+                self.item_attack_interaction(entity, &damage_source, true);
+                self.damage_stats_and_hearts(entity, old_health);
+                self.cause_food_exhaustion(0.1);
+            } else {
+                self.play_server_side_sound(&sound_events::ENTITY_PLAYER_ATTACK_NODAMAGE);
+            }
         }
 
         let world = self.get_world();
