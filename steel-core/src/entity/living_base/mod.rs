@@ -1660,6 +1660,24 @@ impl LivingEntityBase {
         self.state.lock().reset_death_state();
     }
 
+    /// Removes every active effect, mirroring vanilla `LivingEntity.removeAllEffects`.
+    ///
+    /// Returns whether anything was removed.
+    pub fn remove_all_mob_effects(&self) -> bool {
+        let active_effects = self
+            .active_mob_effects
+            .lock()
+            .keys()
+            .copied()
+            .collect::<Vec<_>>();
+
+        let mut removed_any = false;
+        for effect in active_effects {
+            removed_any |= self.remove_mob_effect(effect);
+        }
+        removed_any
+    }
+
     /// Resets state that vanilla gets from constructing a fresh living player for death respawn.
     pub fn reset_for_player_respawn(&self) {
         self.set_sprinting(false);

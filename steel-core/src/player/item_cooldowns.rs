@@ -41,11 +41,19 @@ impl ItemCooldowns {
     }
 
     pub(super) fn add_from_stack(&mut self, stack: &ItemStack) -> Option<(Identifier, i32)> {
-        let cooldown = stack.get(USE_COOLDOWN)?;
-        let duration = cooldown.ticks();
+        let duration = stack.get(USE_COOLDOWN)?.ticks();
+        self.add(stack, duration)
+    }
+
+    /// Starts a cooldown of an explicit length for the stack's cooldown group.
+    ///
+    /// Mirrors vanilla `ItemCooldowns.addCooldown`, which callers such as the
+    /// shield-disabling axe hit use instead of the item's own `use_cooldown`.
+    pub(super) fn add(&mut self, stack: &ItemStack, duration: i32) -> Option<(Identifier, i32)> {
         if duration <= 0 {
             return None;
         }
+
         let group = cooldown_group(stack);
         self.cooldowns.insert(
             group.clone(),
@@ -73,6 +81,17 @@ impl Player {
     /// Starts the stack's vanilla `use_cooldown`, if it has one.
     pub fn apply_item_use_cooldown(&self, stack: &ItemStack) {
         let cooldown = self.item_cooldowns.lock().add_from_stack(stack);
+        if let Some((cooldown_group, duration)) = cooldown {
+            self.send_packet(CCooldown {
+                cooldown_group,
+                duration,
+            });
+        }
+    }
+
+    /// Puts the stack's cooldown group on cooldown for `duration` ticks.
+    pub fn add_item_cooldown(&self, stack: &ItemStack, duration: i32) {
+        let cooldown = self.item_cooldowns.lock().add(stack, duration);
         if let Some((cooldown_group, duration)) = cooldown {
             self.send_packet(CCooldown {
                 cooldown_group,

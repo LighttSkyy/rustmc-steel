@@ -15,7 +15,7 @@ use steel_utils::types::InteractionHand;
 use text_components::TextComponent;
 
 use crate::behavior::items::DefaultItemBehavior;
-use crate::behavior::{InteractionResult, UseItemContext, UseOnContext};
+use crate::behavior::{InteractionResult, UseItemContext, UseOnContext, consumable};
 use crate::entity::damage::DamageSource;
 use crate::entity::{Entity, LivingEntity};
 use crate::player::{Player, player_inventory::EquipmentSwapResult};
@@ -51,16 +51,21 @@ pub trait ItemBehavior: Send + Sync {
     }
 
     /// Called when this item is used (e.g. right click in air).
+    ///
+    /// Mirrors vanilla `Item.use`: consumables start being eaten or drunk,
+    /// swappable equipment swaps, and items that block attacks or act as
+    /// kinetic weapons are simply held.
     fn use_item(&self, context: &mut UseItemContext) -> InteractionResult {
-        // TODO: Mirror Item.use/finishUsingItem for CONSUMABLE, BLOCKS_ATTACKS, and
-        // KINETIC_WEAPON so specialized behaviors inherit the complete Vanilla base path.
-        let Some(equippable) = context.inv.with_item(|item| item.get_equippable().cloned()) else {
-            return InteractionResult::Pass;
-        };
-
-        if !equippable.swappable || !equippable.can_be_equipped_by(context.player.entity_type()) {
-            return InteractionResult::Pass;
+        if let Some(consumable) = context.inv.with_item(|item| item.get(CONSUMABLE).cloned()) {
+            return consumable::start_consuming(&consumable, context);
         }
+
+        let equippable = context.inv.with_item(|item| item.get_equippable().cloned());
+        let Some(equippable) = equippable.filter(|equippable| {
+            equippable.swappable && equippable.can_be_equipped_by(context.player.entity_type())
+        }) else {
+            return hold_item_for_use(context);
+        };
 
         let slot = equippable.slot;
         let result = context.inv.with_inventory(|inventory| {
@@ -107,13 +112,17 @@ pub trait ItemBehavior: Send + Sync {
     }
 
     /// Called every tick while a living entity is actively using this item.
+    ///
+    /// Mirrors vanilla `Item.onUseTick`, which keeps the eating and drinking
+    /// feedback going while the animation runs.
     fn on_use_tick(
         &self,
         _world: &Arc<World>,
-        _user: &dyn LivingEntity,
-        _stack: &mut ItemStack,
-        _ticks_remaining: i32,
+        user: &dyn LivingEntity,
+        stack: &mut ItemStack,
+        ticks_remaining: i32,
     ) {
+        consumable::tick_consuming(stack, user, ticks_remaining);
     }
 
     /// Called when active use is released before completion.
@@ -130,12 +139,17 @@ pub trait ItemBehavior: Send + Sync {
     }
 
     /// Called when active use reaches its full duration.
+    ///
+    /// Mirrors vanilla `Item.finishUsingItem`.
     fn finish_using(
         &self,
         stack: &mut ItemStack,
-        _world: &Arc<World>,
-        _user: &dyn LivingEntity,
+        world: &Arc<World>,
+        user: &dyn LivingEntity,
     ) -> ItemStack {
+        if let Some(consumable) = stack.get(CONSUMABLE).cloned() {
+            consumable::on_consume(&consumable, stack, world, user);
+        }
         stack.copy_with_count(stack.count())
     }
 
@@ -190,6 +204,28 @@ pub trait ItemBehavior: Send + Sync {
             .get_weapon()
             .map(|weapon| weapon.item_damage_per_attack)
     }
+}
+
+/// Vanilla's tail of `Item.use`: items that block attacks or act as kinetic
+/// weapons are just held, which is what raises a shield.
+fn hold_item_for_use(context: &mut UseItemContext) -> InteractionResult {
+    let (blocks_attacks, kinetic_weapon) = context
+        .inv
+        .with_item(|item| (item.has(BLOCKS_ATTACKS), item.has(KINETIC_WEAPON)));
+
+    if blocks_attacks {
+        context.player.start_using_item(context.hand);
+        return InteractionResult::Consume;
+    }
+
+    if kinetic_weapon {
+        context.player.start_using_item(context.hand);
+        // TODO: Vanilla also plays `KineticWeapon.makeSound` here; the component
+        // does not carry the sound in Steel yet.
+        return InteractionResult::Consume;
+    }
+
+    InteractionResult::Pass
 }
 
 /// Registry for item behaviors.

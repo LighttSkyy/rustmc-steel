@@ -89,6 +89,19 @@ pub fn blocking_item_damage(item_damage: ItemDamageFunction, blocked_damage: f32
         .floor() as i32
 }
 
+/// Cooldown ticks applied when an attack disables blocking, e.g. an axe hit.
+///
+/// Vanilla `BlocksAttacks.disableBlockingForTicks`.
+#[must_use]
+pub fn disable_blocking_ticks(blocks_attacks: &BlocksAttacks, base_seconds: f32) -> i32 {
+    let seconds = base_seconds * blocks_attacks.disable_cooldown_scale();
+    if seconds > 0.0 {
+        (seconds * 20.0).round() as i32
+    } else {
+        0
+    }
+}
+
 #[cfg(test)]
 #[expect(
     clippy::float_cmp,

@@ -57,10 +57,11 @@ use steel_protocol::packets::game::{
 };
 use steel_protocol::packets::game::{CLevelEvent, CSetEntityData, CSetExperience};
 use steel_registry::blocks::block_state_ext::BlockStateExt as _;
+use steel_registry::data_components::vanilla_components::BLOCKS_ATTACKS;
 use steel_registry::entity_data::{EntityPose, HumanoidArm, ParticleList};
 use steel_registry::entity_type::{EntityDimensions, EntityTypeRef};
 use steel_registry::game_rules::GameRuleRef;
-use steel_registry::sound_event::SoundEventRef;
+use steel_registry::sound_event::{SoundEventHolder, SoundEventRef};
 use steel_registry::vanilla_block_tags::BlockTag;
 use steel_registry::vanilla_entity_data::PlayerEntityData;
 use steel_registry::vanilla_game_rules::{
@@ -92,6 +93,7 @@ use crate::config::RuntimeConfig;
 use crate::enchantment_helper;
 use crate::entity::damage::DamageSource;
 use crate::entity::entities::ExperienceOrbEntity;
+use crate::entity::item_blocking;
 use crate::entity::{
     DEATH_DURATION, Entity, EntityAnchor, EntityBase, EntityEventSource, EntityMovementEmission,
     EntitySyncedData, LivingEntity, LivingEntityBase, LivingEntitySyncedData, MobEffectSyncChange,
@@ -1613,6 +1615,46 @@ const fn protocol_look_at_anchor(anchor: EntityAnchor) -> LookAtAnchor {
 impl LivingEntity for Player {
     fn living_synced_data(&self) -> Option<&dyn LivingEntitySyncedData> {
         Some(&self.entity_data)
+    }
+
+    /// Vanilla `Player.blockUsingItem`: the shared counter-knockback, plus
+    /// disabling the shield when the attacker's weapon does that, as an axe does.
+    fn block_using_item(&self, attacker: &dyn LivingEntity, source: &DamageSource, damage: f32) {
+        if let Some(defender) = self.as_living_entity() {
+            attacker.blocked_by_item(defender, source, damage);
+        }
+
+        let seconds_to_disable = attacker.seconds_to_disable_blocking();
+        if seconds_to_disable <= 0.0 {
+            return;
+        }
+
+        let Some((blocking_with, _)) = self.item_blocking_with() else {
+            return;
+        };
+        let Some(blocks_attacks) = blocking_with.get(BLOCKS_ATTACKS) else {
+            return;
+        };
+        let cooldown_ticks =
+            item_blocking::disable_blocking_ticks(blocks_attacks, seconds_to_disable);
+        if cooldown_ticks <= 0 {
+            return;
+        }
+
+        self.add_item_cooldown(&blocking_with, cooldown_ticks);
+        self.stop_using_item();
+
+        if let Some(SoundEventHolder::Registry(sound)) = blocks_attacks.disabled_sound() {
+            let pitch = 0.8 + rand::random::<f32>() * 0.4;
+            self.get_world().play_sound_at(
+                sound,
+                self.sound_source(),
+                self.position(),
+                0.8,
+                pitch,
+                None,
+            );
+        }
     }
 
     fn tick_living_entity(&self) {

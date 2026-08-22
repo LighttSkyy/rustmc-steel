@@ -162,6 +162,15 @@ impl FoodData {
             (self.saturation_level + saturation).clamp(0.0, self.food_level as f32);
     }
 
+    /// Applies a food item's own nutrition and saturation.
+    ///
+    /// Mirrors vanilla `FoodData.eat(FoodProperties)`, which takes the
+    /// component's saturation value directly instead of running it through the
+    /// modifier formula.
+    pub fn eat_food(&mut self, nutrition: i32, saturation: f32) {
+        self.add(nutrition, saturation);
+    }
+
     /// Applies the nutrition from eating food, given a **saturation modifier**.
     pub fn eat(&mut self, nutrition: i32, saturation_modifier: f32) {
         self.add(

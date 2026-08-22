@@ -736,6 +736,34 @@ pub trait LivingEntity: Entity {
         to_source.dot(view_vector).clamp(-1.0, 1.0).acos()
     }
 
+    /// Seconds this entity's weapon disables blocking for when its hit lands.
+    ///
+    /// Mirrors vanilla `LivingEntity.getSecondsToDisableBlocking`, which only
+    /// counts the weapon while it is also the entity's active item.
+    fn seconds_to_disable_blocking(&self) -> f32 {
+        if self.is_spectator() {
+            return 0.0;
+        }
+
+        // The weapon lives in the main hand, so using anything in the off hand
+        // makes the active item a different stack and the weapon stops counting.
+        let using_off_hand = self
+            .living_base()
+            .active_item_use()
+            .is_some_and(|active| active.hand() == InteractionHand::OffHand);
+        if using_off_hand {
+            return 0.0;
+        }
+
+        let mut seconds = 0.0;
+        self.with_equipment_slot(EquipmentSlot::MainHand, &mut |stack| {
+            seconds = stack
+                .get_weapon()
+                .map_or(0.0, |weapon| weapon.disable_blocking_for_seconds);
+        });
+        seconds
+    }
+
     /// Runs vanilla `LivingEntity.applyItemBlocking` and returns how much of the
     /// incoming damage the blocking item absorbs.
     fn apply_item_blocking(&self, world: &World, source: &DamageSource, damage: f32) -> f32 {

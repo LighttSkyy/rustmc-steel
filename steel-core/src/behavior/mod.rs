@@ -26,6 +26,7 @@
 
 mod block;
 pub mod blocks;
+pub mod consumable;
 mod context;
 pub mod fluid;
 mod item;
