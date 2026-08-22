@@ -19,8 +19,9 @@ use steel_registry::blocks::{
     behavior::PushReaction, block_state_ext::BlockStateExt as _, properties::BlockStateProperties,
     shapes::is_shape_full_block,
 };
+use steel_registry::data_components::components::BlocksAttacks;
 use steel_registry::data_components::vanilla_components::{
-    GLIDER, SWING_ANIMATION, SwingAnimation,
+    BLOCKS_ATTACKS, GLIDER, SWING_ANIMATION, SwingAnimation,
 };
 use steel_registry::enchantment_effect::EnchantmentEffectComponent;
 use steel_registry::entity_data::{DataValue, EntityPose, HumanoidArm};
@@ -33,9 +34,12 @@ use steel_registry::loot_table::{
     DamageSourceInfo, EntityRef, EntityRefFlags, LootContext, LootTableRef,
 };
 use steel_registry::mob_effect::MobEffectRef;
+use steel_registry::sound_event::SoundEventHolder;
 use steel_registry::sound_event::SoundEventRef;
+use steel_registry::stat::vanilla_stat_types;
 use steel_registry::vanilla_block_tags::BlockTag;
 use steel_registry::vanilla_blocks;
+use steel_registry::vanilla_custom_stats;
 use steel_registry::vanilla_entities;
 use steel_registry::vanilla_entity_type_tags::EntityTypeTag;
 use steel_registry::vanilla_game_rules::{MAX_ENTITY_CRAMMING, MOB_DROPS};
@@ -749,6 +753,7 @@ mod fluid_contact;
 mod generated_entities;
 mod inside_block_effects;
 mod item_based_steering;
+mod item_blocking;
 mod item_frame;
 mod living_base;
 mod living_entity;

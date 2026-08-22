@@ -1,3 +1,5 @@
+use core::f64::consts::PI;
+
 use steel_registry::DyeColor;
 
 use super::*;
@@ -609,7 +611,10 @@ pub trait LivingEntity: Entity {
             damage = 0.0;
         }
 
-        // TODO: apply item blocking before actually_hurt once shield/use-item hooks exist.
+        let blocked_damage = self.apply_item_blocking(world, source, damage);
+        damage -= blocked_damage;
+        let blocked = blocked_damage > 0.0;
+
         if source.is(&vanilla_damage_type_tags::DamageTypeTag::IS_FREEZING)
             && REGISTRY
                 .entity_types
@@ -635,12 +640,19 @@ pub trait LivingEntity: Entity {
         self.resolve_player_responsible_for_damage(world, source);
 
         if took_full_damage {
-            self.broadcast_damage_event(world, source);
-            if !source.is(&vanilla_damage_type_tags::DamageTypeTag::NO_IMPACT) {
+            if blocked {
+                self.play_item_blocked_sound(world);
+            } else {
+                self.broadcast_damage_event(world, source);
+            }
+
+            if !source.is(&vanilla_damage_type_tags::DamageTypeTag::NO_IMPACT)
+                && (!blocked || damage > 0.0)
+            {
                 self.mark_hurt();
                 self.broadcast_hurt_animation(world);
             }
-            self.apply_damage_knockback(source);
+            self.apply_damage_knockback(source, blocked);
         }
 
         if self.is_dead_or_dying() {
@@ -653,11 +665,194 @@ pub trait LivingEntity: Entity {
         }
         // TODO: Play secondary hurt sounds once equipment effects expose them.
 
-        let game_time = self.level().map_or(0, |world| world.game_time());
-        self.living_base()
-            .record_last_damage_source(source, game_time);
+        let success = !blocked || damage > 0.0;
+        if success {
+            let game_time = self.level().map_or(0, |world| world.game_time());
+            self.living_base()
+                .record_last_damage_source(source, game_time);
+        }
 
-        true
+        if blocked_damage > 0.0
+            && blocked_damage < f32::MAX
+            && let Some(player) = self.as_player()
+        {
+            player.award_custom_stat_with_count(
+                &vanilla_custom_stats::DAMAGE_BLOCKED_BY_SHIELD,
+                (blocked_damage * 10.0).round() as i32,
+            );
+        }
+
+        success
+    }
+    /// Returns the stack this entity is blocking with, and the hand holding it,
+    /// once the item's block delay has elapsed.
+    ///
+    /// Mirrors vanilla `LivingEntity.getItemBlockingWith`.
+    fn item_blocking_with(&self) -> Option<(ItemStack, InteractionHand)> {
+        let active_use = self.living_base().active_item_use()?;
+        let hand = active_use.hand();
+
+        let mut blocking_with = None;
+        self.with_equipment_slot(item_blocking::hand_slot(hand), &mut |stack| {
+            let Some(blocks_attacks) = stack.get(BLOCKS_ATTACKS) else {
+                return;
+            };
+            let elapsed_ticks = active_use.duration() - active_use.remaining_ticks();
+            if elapsed_ticks >= item_blocking::block_delay_ticks(blocks_attacks) {
+                blocking_with = Some(stack.copy_with_count(stack.count()));
+            }
+        });
+
+        blocking_with.map(|stack| (stack, hand))
+    }
+
+    /// Mirrors vanilla `LivingEntity.isBlocking`.
+    fn is_blocking(&self) -> bool {
+        self.item_blocking_with().is_some()
+    }
+
+    /// Horizontal angle in radians between this entity's view and the direction
+    /// the damage comes from. Damage without a source position counts as coming
+    /// from straight behind, exactly like vanilla.
+    fn blocking_angle_to(&self, source: &DamageSource) -> f64 {
+        let Some(source_position) = source.source_position else {
+            return PI;
+        };
+
+        let to_source = source_position - self.position();
+        let to_source = DVec3::new(to_source.x, 0.0, to_source.z);
+        // Vanilla's `Vec3.normalize` collapses very short vectors to zero, which
+        // leaves the angle at exactly 90 degrees — still inside the block cone.
+        let length = to_source.length();
+        let to_source = if length < 1.0e-4 {
+            DVec3::ZERO
+        } else {
+            to_source / length
+        };
+
+        // Vanilla's `calculateViewVector(0, yHeadRot)`: head yaw only, flattened.
+        let yaw_radians = f64::from(self.y_head_rot().to_radians());
+        let view_vector = DVec3::new(-yaw_radians.sin(), 0.0, yaw_radians.cos());
+        to_source.dot(view_vector).clamp(-1.0, 1.0).acos()
+    }
+
+    /// Runs vanilla `LivingEntity.applyItemBlocking` and returns how much of the
+    /// incoming damage the blocking item absorbs.
+    fn apply_item_blocking(&self, world: &World, source: &DamageSource, damage: f32) -> f32 {
+        if damage <= 0.0 {
+            return 0.0;
+        }
+
+        let Some((blocking_with, hand)) = self.item_blocking_with() else {
+            return 0.0;
+        };
+        let Some(blocks_attacks) = blocking_with.get(BLOCKS_ATTACKS) else {
+            return 0.0;
+        };
+        if blocks_attacks
+            .bypassed_by()
+            .is_some_and(|damage_types| damage_types.contains(source.damage_type))
+        {
+            return 0.0;
+        }
+
+        // TODO: Vanilla also lets arrows with a piercing level bypass the block
+        // entirely. Steel does not track arrow pierce level yet.
+
+        let angle = self.blocking_angle_to(source);
+        let blocked_damage =
+            item_blocking::resolve_blocked_damage(blocks_attacks, source, damage, angle);
+        self.hurt_blocking_item(blocks_attacks, &blocking_with, hand, blocked_damage);
+
+        if blocked_damage > 0.0
+            && !source.is(&vanilla_damage_type_tags::DamageTypeTag::IS_PROJECTILE)
+            && let Some(direct_entity_id) = source.direct_entity_id
+            && let Some(direct_entity) = world.get_entity_by_id(direct_entity_id)
+            && let Some(attacker) = direct_entity.as_living_entity()
+        {
+            self.block_using_item(attacker, source, damage);
+        }
+
+        blocked_damage
+    }
+
+    /// Wears down the blocking item and awards the item-used stat.
+    ///
+    /// Mirrors vanilla `BlocksAttacks.hurtBlockingItem`, which only does this
+    /// for players.
+    fn hurt_blocking_item(
+        &self,
+        blocks_attacks: &BlocksAttacks,
+        blocking_with: &ItemStack,
+        hand: InteractionHand,
+        blocked_damage: f32,
+    ) {
+        let Some(player) = self.as_player() else {
+            return;
+        };
+        player.award_stat(&vanilla_stat_types::ITEM_USED, blocking_with.item());
+
+        let item_damage =
+            item_blocking::blocking_item_damage(blocks_attacks.item_damage(), blocked_damage);
+        if item_damage <= 0 {
+            return;
+        }
+
+        let has_infinite_materials = player.has_infinite_materials();
+        self.with_equipment_slot_mut(item_blocking::hand_slot(hand), &mut |stack| {
+            stack.hurt_and_break(item_damage, has_infinite_materials);
+        });
+    }
+
+    /// Mirrors vanilla `LivingEntity.blockUsingItem`, called on the entity whose
+    /// item absorbed the hit.
+    fn block_using_item(&self, attacker: &dyn LivingEntity, source: &DamageSource, damage: f32) {
+        let Some(defender) = self.as_living_entity() else {
+            return;
+        };
+        attacker.blocked_by_item(defender, source, damage);
+    }
+
+    /// Mirrors vanilla `LivingEntity.blockedByItem`, called on the attacker whose
+    /// hit was blocked. The base rule shoves the blocker along the line between
+    /// the two; mobs such as the ravager and hoglin override it with more.
+    fn blocked_by_item(&self, defender: &dyn LivingEntity, _source: &DamageSource, _damage: f32) {
+        let defender_position = defender.position();
+        let attacker_position = self.position();
+        defender.knockback(
+            0.5,
+            defender_position.x - attacker_position.x,
+            defender_position.z - attacker_position.z,
+        );
+    }
+
+    /// Plays the blocking item's own sound instead of the generic damage event.
+    ///
+    /// Mirrors vanilla `BlocksAttacks.onBlocked`.
+    fn play_item_blocked_sound(&self, world: &World) {
+        let Some((blocking_with, _)) = self.item_blocking_with() else {
+            return;
+        };
+        let Some(sound) = blocking_with
+            .get(BLOCKS_ATTACKS)
+            .and_then(BlocksAttacks::block_sound)
+        else {
+            return;
+        };
+        let SoundEventHolder::Registry(sound) = sound else {
+            // TODO: Support direct sound holders once entity sound playback can send them.
+            return;
+        };
+
+        let pitch = 0.8 + rand::random::<f32>() * 0.4;
+        world.play_sound_at(
+            sound,
+            self.sound_source(),
+            self.position(),
+            1.0,
+            pitch,
+            None,
+        );
     }
 
     /// Hook before applying damage after vanilla reductions.
@@ -766,14 +961,16 @@ pub trait LivingEntity: Entity {
     }
 
     /// Applies vanilla hurt knockback for a damage source.
-    fn apply_damage_knockback(&self, source: &DamageSource) {
+    fn apply_damage_knockback(&self, source: &DamageSource, blocked: bool) {
         if source.is(&vanilla_damage_type_tags::DamageTypeTag::NO_KNOCKBACK) {
             return;
         }
 
         let (xd, zd) = self.damage_knockback_direction(source);
         self.knockback(DAMAGE_KNOCKBACK_POWER, xd, zd);
-        self.indicate_damage(xd, zd);
+        if !blocked {
+            self.indicate_damage(xd, zd);
+        }
     }
 
     /// Returns the horizontal direction used by vanilla damage knockback.
@@ -1428,11 +1625,6 @@ pub trait LivingEntity: Entity {
 
     /// Checks if the entity is currently using an item.
     fn is_using_item(&self) -> bool {
-        false
-    }
-
-    /// Checks if the entity is blocking with a shield or similar item.
-    fn is_blocking(&self) -> bool {
         false
     }
 
