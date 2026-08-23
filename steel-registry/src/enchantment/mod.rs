@@ -118,6 +118,21 @@ impl Enchantment {
         REGISTRY.items.is_in_tag(item, &tag)
     }
 
+    /// Whether this enchantment is offered for `item` at the enchanting table.
+    ///
+    /// Mirrors vanilla `Enchantment.isPrimaryItem`: the primary tag when the
+    /// enchantment declares one, otherwise the supported tag.
+    #[must_use]
+    pub fn is_primary_item(&self, item: ItemRef) -> bool {
+        let Some(primary_items) = self.primary_items else {
+            return self.can_enchant(item);
+        };
+        let Some(tag) = parse_tag_ref(primary_items) else {
+            return false;
+        };
+        REGISTRY.items.is_in_tag(item, &tag)
+    }
+
     /// Checks if two enchantments are compatible (neither's `exclusive_set` contains the other).
     #[must_use]
     pub fn are_compatible(a: EnchantmentRef, b: EnchantmentRef) -> bool {

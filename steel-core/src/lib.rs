@@ -13,6 +13,7 @@ pub mod chunk;
 pub mod chunk_saver;
 pub mod command;
 pub mod config;
+pub mod enchantment_generation;
 pub(crate) mod enchantment_helper;
 pub mod entity;
 pub mod fluid;
