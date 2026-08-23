@@ -258,6 +258,10 @@ pub struct Player {
     /// with the player and re-spawn on login (vanilla `ServerPlayer.enderPearls`).
     ender_pearls: SyncMutex<Vec<Weak<dyn Entity>>>,
 
+    /// Seed behind the enchanting table's three offers. Vanilla keeps it on the
+    /// player so the offers stay put until something is actually enchanted.
+    enchantment_seed: SyncMutex<i32>,
+
     /// The counter keeping track of this player's statistics.
     stats: SyncMutex<StatsCounter>,
 }
@@ -549,6 +553,7 @@ impl Player {
             tick_state: SyncMutex::new(PlayerTickState::new()),
             sleep_state: SyncMutex::new(PlayerSleepState::new()),
             respawn_config: SyncMutex::new(None),
+            enchantment_seed: SyncMutex::new(rand::random::<i32>()),
             abilities: SyncMutex::new(Abilities::default()),
             block_breaking: SyncMutex::new(BlockBreakingManager::new()),
             living_base,
@@ -934,6 +939,25 @@ impl Player {
         if world.get_game_rule(&IMMEDIATE_RESPAWN) {
             self.respawn();
         }
+    }
+
+    /// Returns the seed behind the enchanting table's offers.
+    ///
+    /// Mirrors vanilla `Player.getEnchantmentSeed`.
+    #[must_use]
+    pub fn enchantment_seed(&self) -> i32 {
+        *self.enchantment_seed.lock()
+    }
+
+    /// Charges the levels an enchantment cost and rolls a fresh offer seed.
+    ///
+    /// Mirrors vanilla `Player.onEnchantmentPerformed`.
+    ///
+    /// TODO: Vanilla persists this seed with the player; Steel rerolls it on
+    /// login until player data carries it.
+    pub fn on_enchantment_performed(&self, levels: i32) {
+        self.give_experience_levels(-levels);
+        *self.enchantment_seed.lock() = rand::random::<i32>();
     }
 
     /// Returns whether the Player can eat
