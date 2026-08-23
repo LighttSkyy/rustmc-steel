@@ -969,3 +969,6 @@ impl Player {
         self.broadcast_inventory_changes();
     }
 }
+
+#[cfg(test)]
+mod tests;

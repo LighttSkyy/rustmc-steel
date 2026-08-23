@@ -133,3 +133,106 @@ pub fn tick_consuming(stack: &ItemStack, user: &dyn LivingEntity, remaining_tick
         emit_particles_and_sounds(consumable, user);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use steel_registry::{init_vanilla_registry, items::Item, vanilla_items, vanilla_mob_effects};
+    use steel_utils::types::GameType;
+
+    use super::*;
+    use crate::test_support::{TestPlayerBuilder, fresh_test_world};
+
+    /// A survival player with an empty stomach, ready to eat.
+    fn hungry_player(key: &'static str) -> (Arc<World>, Arc<Player>) {
+        init_vanilla_registry();
+        let world = fresh_test_world(key);
+        let player = TestPlayerBuilder::new(Arc::clone(&world), "Eater", 1).build();
+        player.restore_game_modes(GameType::Survival, None);
+        player.set_client_loaded(true);
+        {
+            let mut food = player.food_data.lock();
+            food.food_level = 6;
+            food.saturation_level = 0.0;
+        }
+        (world, player)
+    }
+
+    /// Eats one `item` the way finishing the use animation does.
+    fn eat(world: &Arc<World>, player: &Player, item: &'static Item) {
+        let mut stack = ItemStack::new(item);
+        let Some(consumable) = stack.get(CONSUMABLE).cloned() else {
+            panic!("{} should carry a consumable component", item.key);
+        };
+        on_consume(&consumable, &mut stack, world, player);
+        assert!(stack.is_empty(), "one eaten item should leave nothing");
+    }
+
+    #[test]
+    fn a_golden_apple_gives_vanilla_absorption_and_regeneration() {
+        let (world, player) = hungry_player("consume_golden_apple");
+
+        eat(&world, &player, &vanilla_items::GOLDEN_APPLE);
+
+        let Some(absorption) = player.mob_effect(vanilla_mob_effects::ABSORPTION) else {
+            panic!("a golden apple should grant absorption");
+        };
+        assert_eq!(absorption.amplifier(), 0);
+        assert_eq!(absorption.duration(), 2400);
+
+        let Some(regeneration) = player.mob_effect(vanilla_mob_effects::REGENERATION) else {
+            panic!("a golden apple should grant regeneration");
+        };
+        assert_eq!(regeneration.amplifier(), 1);
+        assert_eq!(regeneration.duration(), 100);
+    }
+
+    #[test]
+    fn an_enchanted_golden_apple_gives_all_four_effects() {
+        let (world, player) = hungry_player("consume_enchanted_golden_apple");
+
+        eat(&world, &player, &vanilla_items::ENCHANTED_GOLDEN_APPLE);
+
+        let Some(absorption) = player.mob_effect(vanilla_mob_effects::ABSORPTION) else {
+            panic!("an enchanted golden apple should grant absorption");
+        };
+        assert_eq!(absorption.amplifier(), 3);
+        assert!(player.has_mob_effect(vanilla_mob_effects::REGENERATION));
+        assert!(player.has_mob_effect(vanilla_mob_effects::RESISTANCE));
+        assert!(player.has_mob_effect(vanilla_mob_effects::FIRE_RESISTANCE));
+    }
+
+    #[test]
+    fn eating_restores_hunger_and_saturation() {
+        let (world, player) = hungry_player("consume_restores_hunger");
+
+        eat(&world, &player, &vanilla_items::GOLDEN_APPLE);
+
+        let food = player.food_data.lock();
+        // A golden apple is worth four hunger and 9.6 saturation, clamped to
+        // the new hunger level.
+        assert_eq!(food.food_level, 10);
+        assert!((food.saturation_level - 9.6).abs() < 1.0e-4);
+    }
+
+    #[test]
+    fn a_full_player_refuses_ordinary_food_but_not_a_golden_apple() {
+        let (_world, player) = hungry_player("consume_full_player");
+        {
+            let mut food = player.food_data.lock();
+            food.food_level = 20;
+            food.saturation_level = 20.0;
+        }
+
+        assert!(!can_consume(
+            &player,
+            &ItemStack::new(&vanilla_items::BREAD)
+        ));
+        // Golden apples carry `can_always_eat`.
+        assert!(can_consume(
+            &player,
+            &ItemStack::new(&vanilla_items::GOLDEN_APPLE)
+        ));
+    }
+}

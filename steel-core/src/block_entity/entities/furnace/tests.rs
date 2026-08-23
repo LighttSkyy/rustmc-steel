@@ -1,3 +1,6 @@
+use std::io::Cursor;
+
+use simdnbt::borrow::read_compound;
 use steel_registry::{init_vanilla_registry, vanilla_blocks, vanilla_items};
 
 use super::*;
@@ -151,4 +154,56 @@ fn only_fuel_and_one_bucket_go_into_the_fuel_slot() {
     assert!(!container.can_place_item(SLOT_FUEL, &ItemStack::new(&vanilla_items::IRON_INGOT)));
     assert!(!container.can_place_item(SLOT_RESULT, &ItemStack::new(&vanilla_items::COAL)));
     assert!(container.can_place_item(SLOT_INPUT, &ItemStack::new(&vanilla_items::IRON_INGOT)));
+}
+
+#[test]
+fn a_saved_furnace_comes_back_with_its_items_and_timers() {
+    let furnace = test_furnace();
+    {
+        let mut container = furnace.container.lock();
+        container.set_item(
+            SLOT_INPUT,
+            ItemStack::with_count(&vanilla_items::RAW_IRON, 5),
+        );
+        container.set_item(SLOT_FUEL, ItemStack::with_count(&vanilla_items::COAL, 3));
+        container.set_item(
+            SLOT_RESULT,
+            ItemStack::with_count(&vanilla_items::IRON_INGOT, 2),
+        );
+    }
+    for _ in 0..250 {
+        furnace.container.lock().tick();
+    }
+
+    let saved = furnace.save_custom_only();
+    let mut bytes = Vec::new();
+    saved.write(&mut bytes);
+    let mut cursor = Cursor::new(bytes.as_slice());
+    let Ok(borrowed) = read_compound(&mut cursor) else {
+        panic!("saved furnace data should reborrow");
+    };
+
+    let resumed = test_furnace();
+    resumed.load_additional(&borrowed);
+
+    let (before, after) = (furnace.container.lock(), resumed.container.lock());
+    assert_eq!(
+        after.get_item(SLOT_INPUT).count(),
+        before.get_item(SLOT_INPUT).count()
+    );
+    assert_eq!(
+        after.get_item(SLOT_FUEL).count(),
+        before.get_item(SLOT_FUEL).count()
+    );
+    assert_eq!(
+        after.get_item(SLOT_RESULT).count(),
+        before.get_item(SLOT_RESULT).count()
+    );
+    assert_eq!(after.lit_time_remaining(), before.lit_time_remaining());
+    assert_eq!(after.lit_total_time(), before.lit_total_time());
+    assert_eq!(after.cooking_timer(), before.cooking_timer());
+    assert_eq!(after.cooking_total_time(), before.cooking_total_time());
+    // The experience owed for what was already smelted survives a reload too.
+    assert_eq!(after.recipes_used.len(), before.recipes_used.len());
+    assert_eq!(after.recipes_used[0].1, before.recipes_used[0].1);
 }
