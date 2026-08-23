@@ -33,6 +33,17 @@ pub trait MenuKind: ErasedType + Send + Sync {
     /// any result. No-op for kinds without a rename input.
     fn on_rename(&mut self, _behavior: &mut MenuBehavior, _name: String, _player: &Player) {}
 
+    /// Handles a click on one of the menu's own buttons, such as picking one of
+    /// the enchanting table's three offers. Returns whether the click was taken.
+    fn on_button_click(
+        &mut self,
+        _behavior: &mut MenuBehavior,
+        _button_id: i32,
+        _player: &Player,
+    ) -> bool {
+        false
+    }
+
     /// Runs after initial contents are built but before they're sent, so
     /// anything populated here appears in the first render.
     fn on_open(

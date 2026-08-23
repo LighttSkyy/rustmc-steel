@@ -4,11 +4,12 @@
 //! table seeds it per player so its three offers stay stable until the player
 //! enchants something, and the client must be able to predict them.
 
-use steel_registry::REGISTRY;
 use steel_registry::data_components::vanilla_components::ENCHANTABLE;
 use steel_registry::enchantment::{Enchantment, EnchantmentCost, EnchantmentRef};
 use steel_registry::item_stack::ItemStack;
+use steel_registry::vanilla_enchantment_tags::EnchantmentTag;
 use steel_registry::vanilla_items;
+use steel_registry::{REGISTRY, TaggedRegistryExt as _};
 use steel_utils::random::Random;
 
 /// Bookshelves beyond this many stop adding power.
@@ -54,19 +55,38 @@ pub fn enchantment_cost(
     }
 }
 
-/// Every enchantment that could land on `stack` at this power level.
+/// The enchantments an enchanting table may offer, vanilla's
+/// `#minecraft:in_enchanting_table` tag.
+#[must_use]
+pub fn enchanting_table_candidates() -> Vec<EnchantmentRef> {
+    REGISTRY
+        .enchantments
+        .iter()
+        .map(|(_, enchantment)| enchantment)
+        .filter(|enchantment| {
+            REGISTRY
+                .enchantments
+                .is_in_tag(enchantment, &EnchantmentTag::IN_ENCHANTING_TABLE)
+        })
+        .collect()
+}
+
+/// Every candidate that could land on `stack` at this power level.
 ///
 /// Mirrors vanilla `EnchantmentHelper.getAvailableEnchantmentResults`: books
 /// accept everything, other items only their primary enchantments, and each
 /// enchantment contributes the highest level whose cost window contains `power`.
 #[must_use]
-pub fn available_enchantment_results(power: i32, stack: &ItemStack) -> Vec<EnchantmentInstance> {
+pub fn available_enchantment_results(
+    power: i32,
+    stack: &ItemStack,
+    candidates: &[EnchantmentRef],
+) -> Vec<EnchantmentInstance> {
     let is_book = stack.is(&vanilla_items::BOOK);
 
-    REGISTRY
-        .enchantments
+    candidates
         .iter()
-        .map(|(_, enchantment)| enchantment)
+        .copied()
         .filter(|enchantment| is_book || enchantment.is_primary_item(stack.item()))
         .filter_map(|enchantment| level_for_power(enchantment, power))
         .collect()
@@ -90,6 +110,7 @@ pub fn select_enchantments(
     random: &mut impl Random,
     stack: &ItemStack,
     enchantment_cost: i32,
+    candidates: &[EnchantmentRef],
 ) -> Vec<EnchantmentInstance> {
     let mut results = Vec::new();
     let Some(enchantable) = stack.get(ENCHANTABLE) else {
@@ -104,7 +125,7 @@ pub fn select_enchantments(
     let jitter = (random.next_f32() + random.next_f32() - 1.0) * 0.15;
     power = ((power as f32).mul_add(jitter, power as f32).round() as i32).max(1);
 
-    let mut candidates = available_enchantment_results(power, stack);
+    let mut candidates = available_enchantment_results(power, stack, candidates);
     if candidates.is_empty() {
         return results;
     }
@@ -227,8 +248,8 @@ mod tests {
         let mut first = LegacyRandom::from_seed(42);
         let mut second = LegacyRandom::from_seed(42);
         assert_eq!(
-            select_enchantments(&mut first, &stack, 30),
-            select_enchantments(&mut second, &stack, 30)
+            select_enchantments(&mut first, &stack, 30, &enchanting_table_candidates()),
+            select_enchantments(&mut second, &stack, 30, &enchanting_table_candidates())
         );
     }
 
@@ -238,7 +259,8 @@ mod tests {
 
         for seed in 0..128 {
             let mut random = LegacyRandom::from_seed(seed);
-            let picked = select_enchantments(&mut random, &stack, 30);
+            let picked =
+                select_enchantments(&mut random, &stack, 30, &enchanting_table_candidates());
             for (index, first) in picked.iter().enumerate() {
                 for second in &picked[index + 1..] {
                     assert!(

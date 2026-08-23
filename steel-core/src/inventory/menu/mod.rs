@@ -153,6 +153,13 @@ impl Menu {
         kind.on_rename(behavior, name.into(), player);
     }
 
+    /// Routes a client button click to the menu's kind. Returns whether the
+    /// kind acted on it.
+    pub fn click_menu_button(&mut self, button_id: i32, player: &Player) -> bool {
+        let Self { behavior, kind, .. } = self;
+        kind.on_button_click(behavior, button_id, player)
+    }
+
     /// Clears or counts crafting-grid items in the base inventory menu,
     /// returning the number cleared or counted. Returns 0 for any other menu.
     pub(crate) fn clear_or_count_crafting_items(
