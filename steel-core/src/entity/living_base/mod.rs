@@ -27,6 +27,7 @@ use steel_utils::{BlockPos, Identifier};
 use uuid::Uuid;
 
 use crate::entity::attribute::{AttributeMap, AttributeModifier, AttributeModifierOperation};
+use crate::entity::combat_tracker::CombatTracker;
 use crate::entity::damage::DamageSource;
 use crate::entity::{LivingEntity, SharedEntity, WeakEntity};
 use crate::inventory::equipment::{EntityEquipment, EquipmentSlot, OwnedEntityEquipment};
@@ -718,6 +719,7 @@ pub struct LivingEntityBase {
     pending_equipment_changes: SyncMutex<[Option<ItemStack>; EquipmentSlot::ALL.len()]>,
     equipment_attribute_modifiers:
         SyncMutex<[Vec<EquipmentAttributeModifierKey>; EquipmentSlot::ALL.len()]>,
+    combat_tracker: SyncMutex<CombatTracker>,
 }
 
 #[derive(Debug)]
@@ -764,6 +766,7 @@ impl LivingEntityBase {
             last_equipment_items: SyncMutex::new(array::from_fn(|_| ItemStack::empty())),
             pending_equipment_changes: SyncMutex::new(array::from_fn(|_| None)),
             equipment_attribute_modifiers: SyncMutex::new(array::from_fn(|_| Vec::new())),
+            combat_tracker: SyncMutex::new(CombatTracker::default()),
         }
     }
 
@@ -771,6 +774,14 @@ impl LivingEntityBase {
     #[inline]
     pub const fn attributes(&self) -> &SyncMutex<AttributeMap> {
         &self.attributes
+    }
+
+    /// Returns the damage log behind this entity's death message.
+    ///
+    /// Mirrors vanilla `LivingEntity.getCombatTracker`.
+    #[inline]
+    pub const fn combat_tracker(&self) -> &SyncMutex<CombatTracker> {
+        &self.combat_tracker
     }
 
     /// Applies vanilla constructor-time synced-data mutations for living entities.

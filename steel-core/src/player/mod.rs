@@ -52,8 +52,9 @@ use sleep_state::PlayerSleepState;
 use std::mem::replace;
 use std::sync::{Arc, Weak};
 use steel_protocol::packets::game::{
-    CEntityEvent, CPlayerCombatKill, CPlayerLookAt, CRespawn, CSetDefaultSpawnPosition, CSetHealth,
-    CSetHeldSlot, CSetPassengers, ClientCommandAction, LookAtAnchor, RelativeMovement, SoundSource,
+    CEntityEvent, CPlayerCombatEnd, CPlayerCombatEnter, CPlayerCombatKill, CPlayerLookAt, CRespawn,
+    CSetDefaultSpawnPosition, CSetHealth, CSetHeldSlot, CSetPassengers, ClientCommandAction,
+    LookAtAnchor, RelativeMovement, SoundSource,
 };
 use steel_protocol::packets::game::{CLevelEvent, CSetEntityData, CSetExperience};
 use steel_registry::blocks::block_state_ext::BlockStateExt as _;
@@ -62,6 +63,7 @@ use steel_registry::entity_data::{EntityPose, HumanoidArm, ParticleList};
 use steel_registry::entity_type::{EntityDimensions, EntityTypeRef};
 use steel_registry::game_rules::GameRuleRef;
 use steel_registry::sound_event::{SoundEventHolder, SoundEventRef};
+use steel_registry::stat::vanilla_stat_types;
 use steel_registry::vanilla_block_tags::BlockTag;
 use steel_registry::vanilla_entity_data::PlayerEntityData;
 use steel_registry::vanilla_game_rules::{
@@ -69,8 +71,8 @@ use steel_registry::vanilla_game_rules::{
     SHOW_DEATH_MESSAGES,
 };
 use steel_registry::{
-    level_events, sound_events, vanilla_attributes, vanilla_damage_type_tags, vanilla_entities,
-    vanilla_game_events,
+    level_events, sound_events, vanilla_attributes, vanilla_custom_stats, vanilla_damage_type_tags,
+    vanilla_entities, vanilla_game_events,
 };
 use steel_utils::{entity_events::EntityStatus, locks::Shared};
 use tick_state::PlayerTickState;
@@ -80,7 +82,8 @@ use arc_swap::ArcSwap;
 use steel_utils::locks::SyncMutex;
 use steel_utils::types::{Difficulty, GameType, InteractionHand};
 use text_components::resolving::TextResolutor;
-use text_components::translation::TranslatedMessage;
+
+use crate::entity::death_message::{death_message, kill_credit};
 use text_components::{
     Modifier as _, TextComponent,
     interactivity::{ClickEvent, HoverEvent},
@@ -853,16 +856,33 @@ impl Player {
         let damage = (damage - self.get_absorption_amount()).max(0.0);
         self.set_absorption_amount(self.get_absorption_amount() - (original_damage - damage));
 
-        // TODO: combat tracker (getCombatTracker().recordDamage)
+        let absorbed_damage = original_damage - damage;
+        if absorbed_damage > 0.0 && absorbed_damage < f32::MAX {
+            self.award_custom_stat_with_count(
+                &vanilla_custom_stats::DAMAGE_ABSORBED,
+                (absorbed_damage * 10.0).round() as i32,
+            );
+        }
+
         if damage != 0.0 {
             self.cause_food_exhaustion(source.damage_type.exhaustion);
+            LivingEntity::record_combat_damage(self, source, damage);
             self.set_health(self.get_health() - damage);
+            if damage < f32::MAX {
+                self.award_custom_stat_with_count(
+                    &vanilla_custom_stats::DAMAGE_TAKEN,
+                    (damage * 10.0).round() as i32,
+                );
+            }
             self.game_event(&vanilla_game_events::ENTITY_DAMAGE);
         }
     }
 
     /// Vanilla: `ServerPlayer.die()` (does NOT call `super.die()`).
-    fn die(&self, source: &DamageSource) {
+    ///
+    /// The source only reaches vanilla's `dropAllDeathLoot` and its criteria
+    /// triggers; the death message itself comes from the combat tracker.
+    fn die(&self, _source: &DamageSource) {
         if self.is_removed() {
             return;
         }
@@ -893,16 +913,10 @@ impl Player {
 
         let show_death_messages = world.get_game_rule(&SHOW_DEATH_MESSAGES);
 
-        // TODO: use CombatTracker for multi-arg messages (killer name, item, etc.)
-        let death_key = format!("death.attack.{}", source.damage_type.message_id);
-        let death_message = TranslatedMessage {
-            key: death_key.into(),
-            fallback: None,
-            args: Some(Box::new([TextComponent::plain(
-                self.gameprofile.name.clone(),
-            )])),
-        }
-        .component();
+        let death_message = {
+            let tracker = self.living_base.combat_tracker().lock();
+            death_message(&tracker, &world, self)
+        };
 
         self.send_packet(CPlayerCombatKill {
             player_id: self.id(),
@@ -933,11 +947,43 @@ impl Player {
             }
         }
 
+        self.award_kill_stats(&world);
+
         self.clear_fire();
         self.set_ticks_frozen(0);
+        LivingEntity::recheck_combat_status(self);
 
         if world.get_game_rule(&IMMEDIATE_RESPAWN) {
             self.respawn();
+        }
+    }
+
+    /// Records the death on both sides of the kill.
+    ///
+    /// Mirrors the statistics half of vanilla `ServerPlayer.die` and
+    /// `ServerPlayer.awardKillScore`: the victim counts the death and what
+    /// killed it, the killer counts the kill.
+    fn award_kill_stats(&self, world: &World) {
+        self.award_custom_stat(&vanilla_custom_stats::DEATHS);
+        self.reset_stat(vanilla_stat_types::CUSTOM.get(&vanilla_custom_stats::TIME_SINCE_DEATH));
+        self.reset_stat(vanilla_stat_types::CUSTOM.get(&vanilla_custom_stats::TIME_SINCE_REST));
+
+        let Some(killer) = kill_credit(world, self) else {
+            return;
+        };
+        self.award_stat(&vanilla_stat_types::ENTITY_KILLED_BY, killer.entity_type());
+
+        // Vanilla `awardKillScore` skips a player who killed themselves.
+        if killer.id() == self.id() {
+            return;
+        }
+        if let Some(killer_player) = killer.as_player() {
+            killer_player.award_stat(&vanilla_stat_types::ENTITY_KILLED, self.entity_type());
+            if self.entity_type() == &vanilla_entities::PLAYER {
+                killer_player.award_custom_stat(&vanilla_custom_stats::PLAYER_KILLS);
+            } else {
+                killer_player.award_custom_stat(&vanilla_custom_stats::MOB_KILLS);
+            }
         }
     }
 
@@ -1752,6 +1798,21 @@ impl LivingEntity for Player {
 
     fn hurt_broadcast_chunk(&self) -> ChunkPos {
         *self.last_chunk_pos.lock()
+    }
+
+    /// Mirrors vanilla `ServerPlayer.onEnterCombat`.
+    fn on_enter_combat(&self) {
+        self.send_packet(CPlayerCombatEnter);
+    }
+
+    /// Mirrors vanilla `ServerPlayer.onLeaveCombat`.
+    fn on_leave_combat(&self) {
+        let duration = self
+            .living_base
+            .combat_tracker()
+            .lock()
+            .combat_duration(Entity::tick_count(self));
+        self.send_packet(CPlayerCombatEnd { duration });
     }
 
     fn die(&self, source: &DamageSource) {

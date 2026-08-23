@@ -738,8 +738,10 @@ mod base;
 mod block_effects;
 mod callback;
 mod combat_rules;
+pub mod combat_tracker;
 pub mod consume_effects;
 pub mod damage;
+pub mod death_message;
 pub(crate) mod dismount_helper;
 pub mod entities;
 #[expect(
@@ -786,6 +788,10 @@ pub use callback::{
     EntityChunkCallback, EntityLevelCallback, InactiveEntityCallback, NullEntityCallback,
     PlayerEntityCallback, RemovalReason,
 };
+pub use combat_tracker::{
+    CombatContext, CombatEntry, CombatTracker, CombatTransition, FallLocation,
+};
+pub use death_message::death_message;
 pub(crate) use entity::apply_entity_look_at;
 pub use entity::{
     AcceptedClientMovement, AcceptedClientMovementOutcome, Entity, EntityEventSource,

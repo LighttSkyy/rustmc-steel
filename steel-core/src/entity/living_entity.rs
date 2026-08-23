@@ -1,6 +1,7 @@
 use core::f64::consts::PI;
 
 use steel_registry::DyeColor;
+use steel_registry::stat::custom::CustomStat;
 
 use super::*;
 
@@ -356,6 +357,78 @@ pub trait LivingEntity: Entity {
     fn is_alive(&self) -> bool {
         !self.is_dead_or_dying()
     }
+
+    /// Returns where a fall this entity is taking would be blamed on.
+    ///
+    /// Mirrors vanilla `FallLocation.getCurrentFallLocation`.
+    fn current_fall_location(&self) -> Option<FallLocation> {
+        if let Some(pos) = self.living_base().last_climbable_pos()
+            && let Some(world) = self.level()
+        {
+            return Some(FallLocation::from_block_state(world.get_block_state(pos)));
+        }
+        if self.is_in_water() {
+            return Some(FallLocation::Water);
+        }
+        None
+    }
+
+    /// Logs one landed hit in the combat tracker.
+    ///
+    /// Mirrors the vanilla `getCombatTracker().recordDamage(source, damage)`
+    /// calls in `LivingEntity.actuallyHurt` and `Player.actuallyHurt`.
+    fn record_combat_damage(&self, source: &DamageSource, damage: f32) {
+        let source_is_living = source
+            .causing_entity_id
+            .and_then(|entity_id| {
+                self.level()
+                    .and_then(|world| world.get_entity_by_id(entity_id))
+            })
+            .is_some_and(|entity| entity.is_living_entity());
+
+        let context = CombatContext {
+            tick_count: self.tick_count(),
+            alive: LivingEntity::is_alive(self),
+            fall_distance: self.fall_distance() as f32,
+            fall_location: self.current_fall_location(),
+            source_is_living,
+        };
+
+        let transition = self
+            .living_base()
+            .combat_tracker()
+            .lock()
+            .record_damage(source, damage, context);
+        self.apply_combat_transition(transition);
+    }
+
+    /// Expires a stale combat log.
+    ///
+    /// Mirrors vanilla `getCombatTracker().recheckStatus()`.
+    fn recheck_combat_status(&self) {
+        let transition = self
+            .living_base()
+            .combat_tracker()
+            .lock()
+            .recheck_status(self.tick_count(), LivingEntity::is_alive(self));
+        self.apply_combat_transition(transition);
+    }
+
+    /// Runs the vanilla `onEnterCombat` / `onLeaveCombat` callbacks.
+    fn apply_combat_transition(&self, transition: CombatTransition) {
+        if transition.left_combat {
+            self.on_leave_combat();
+        }
+        if transition.entered_combat {
+            self.on_enter_combat();
+        }
+    }
+
+    /// Mirrors vanilla `LivingEntity.onEnterCombat` (empty for non-players).
+    fn on_enter_combat(&self) {}
+
+    /// Mirrors vanilla `LivingEntity.onLeaveCombat` (empty for non-players).
+    fn on_leave_combat(&self) {}
 
     /// Returns vanilla `LivingEntity.getArmorCoverPercentage()`.
     fn get_armor_cover_percentage(&self) -> f32 {
@@ -950,7 +1023,26 @@ pub trait LivingEntity: Entity {
         {
             let absorb_value = (resistance.amplifier() + 1) * 5;
             let absorb = 25 - absorb_value;
+            let old_damage = damage;
             damage = (damage * absorb as f32 / 25.0).max(0.0);
+
+            let damage_resisted = old_damage - damage;
+            if damage_resisted > 0.0 && damage_resisted < f32::MAX {
+                let count = (damage_resisted * 10.0).round() as i32;
+                if let Some(player) = self.as_player() {
+                    player.award_custom_stat_with_count(
+                        &vanilla_custom_stats::DAMAGE_RESISTED,
+                        count,
+                    );
+                } else if let Some(world) = self.level() {
+                    award_damage_stat_to_attacker(
+                        &world,
+                        source,
+                        &vanilla_custom_stats::DAMAGE_DEALT_RESISTED,
+                        count,
+                    );
+                }
+            }
         }
 
         if damage <= 0.0 {
@@ -981,7 +1073,18 @@ pub trait LivingEntity: Entity {
         let damage = (damage - self.get_absorption_amount()).max(0.0);
         self.set_absorption_amount(self.get_absorption_amount() - (original_damage - damage));
 
+        let absorbed_damage = original_damage - damage;
+        if absorbed_damage > 0.0 && absorbed_damage < f32::MAX {
+            award_damage_stat_to_attacker(
+                world,
+                source,
+                &vanilla_custom_stats::DAMAGE_DEALT_ABSORBED,
+                (absorbed_damage * 10.0).round() as i32,
+            );
+        }
+
         if damage != 0.0 {
+            self.record_combat_damage(source, damage);
             self.set_health(self.get_health() - damage);
             self.set_absorption_amount(self.get_absorption_amount() - damage);
             self.game_event(&vanilla_game_events::ENTITY_DAMAGE);
@@ -1103,6 +1206,7 @@ pub trait LivingEntity: Entity {
             return;
         }
 
+        self.recheck_combat_status();
         self.game_event(&vanilla_game_events::ENTITY_DIE);
         self.drop_all_death_loot(source);
         self.broadcast_entity_event(EntityStatus::Death);
@@ -1994,6 +2098,9 @@ pub trait LivingEntity: Entity {
         self.tick_mob_effects();
         self.tick_arrow_count();
         self.detect_equipment_updates();
+        if self.tick_count() % 20 == 0 {
+            self.recheck_combat_status();
+        }
 
         if self.is_dead_or_dying() {
             self.tick_death();
@@ -3143,6 +3250,25 @@ pub trait LivingEntity: Entity {
             }
             // TODO: WAYPOINT_TRANSMIT_RANGE → waypoint manager
         }
+    }
+}
+
+/// Awards a damage statistic to the player ultimately responsible for `source`.
+///
+/// Mirrors the vanilla `source.getEntity() instanceof ServerPlayer` branches in
+/// `LivingEntity.actuallyHurt` and `LivingEntity.getDamageAfterMagicAbsorb`.
+fn award_damage_stat_to_attacker(
+    world: &World,
+    source: &DamageSource,
+    stat: &'static CustomStat,
+    count: i32,
+) {
+    if let Some(entity) = source
+        .causing_entity_id
+        .and_then(|entity_id| world.get_entity_by_id(entity_id))
+        && let Some(player) = entity.as_player()
+    {
+        player.award_custom_stat_with_count(stat, count);
     }
 }
 
