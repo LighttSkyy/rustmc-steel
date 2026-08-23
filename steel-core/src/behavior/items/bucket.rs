@@ -8,8 +8,7 @@
 use crate::behavior::context::InteractionResult;
 use crate::behavior::item_utils::create_filled_result;
 use crate::behavior::{
-    BLOCK_BEHAVIORS, BlockStateBehaviorExt, FLUID_BEHAVIORS, ItemBehavior, UseItemContext,
-    pickup_waterlogged_block,
+    BLOCK_BEHAVIORS, BlockStateBehaviorExt, ItemBehavior, UseItemContext, pickup_waterlogged_block,
 };
 use crate::entity::Entity;
 use crate::fluid::FluidStateExt;
@@ -22,6 +21,7 @@ use steel_registry::fluid::FluidState;
 use steel_registry::item_stack::ItemStack;
 use steel_registry::level_events;
 use steel_registry::sound_events;
+use steel_registry::stat::vanilla_stat_types;
 use steel_registry::vanilla_blocks;
 use steel_registry::vanilla_fluids;
 use steel_registry::vanilla_game_events;
@@ -65,6 +65,15 @@ fn filled_bucket_success_stack(context: &UseItemContext) -> ItemStack {
     }
 }
 
+/// Vanilla `BucketItem.use` awards the item-used stat on every successful fill
+/// or empty.
+fn award_bucket_used(context: &UseItemContext) {
+    let item = context.inv.with_item(|item| item.item());
+    context
+        .player
+        .award_stat(&vanilla_stat_types::ITEM_USED, item);
+}
+
 fn use_empty_bucket(context: &mut UseItemContext) -> InteractionResult {
     let (start, end) = context.player.get_ray_endpoints();
 
@@ -100,6 +109,8 @@ fn use_empty_bucket(context: &mut UseItemContext) -> InteractionResult {
     if let Some(result) =
         block_behavior.pickup_block(context.world, hit_pos, hit_state, Some(context.player))
     {
+        award_bucket_used(context);
+
         // Apply sound
         if let Some(sound) = result.sound {
             // Vanilla `BucketItem.use`: `bucketPickupBlock.getPickupSound()...player.playSound(...)`.
@@ -125,6 +136,8 @@ fn use_empty_bucket(context: &mut UseItemContext) -> InteractionResult {
         hit_state,
         Some(context.player),
     ) {
+        award_bucket_used(context);
+
         if let Some(sound) = result.sound {
             // Vanilla `BucketItem.use`: `bucketPickupBlock.getPickupSound()...player.playSound(...)`.
             context.player.play_sound(sound, 1.0, 1.0);
@@ -146,10 +159,6 @@ fn use_empty_bucket(context: &mut UseItemContext) -> InteractionResult {
 }
 
 // TODO: Refactor into smaller helpers once all bucket types are implemented
-#[expect(
-    clippy::too_many_lines,
-    reason = "mirrors vanilla's emptyContents flow; splitting would obscure the sequential placement logic"
-)]
 fn use_filled_bucket(fluid_block: BlockRef, context: &mut UseItemContext) -> InteractionResult {
     // Raytrace to find target block
     let (start, end) = context.player.get_ray_endpoints();
@@ -252,22 +261,14 @@ fn use_filled_bucket(fluid_block: BlockRef, context: &mut UseItemContext) -> Int
 
             // Place fluid block
             let fluid_state_to_place = fluid_block.default_state();
+            // Vanilla schedules the first fluid tick from `LiquidBlock.onPlace`,
+            // which this set_block runs. Scheduling it here too would also
+            // schedule for lava that `shouldSpreadLiquid` just turned into
+            // obsidian against neighbouring water.
             if context
                 .world
                 .set_block(pos, fluid_state_to_place, UpdateFlags::UPDATE_ALL_IMMEDIATE)
             {
-                let fluid_ref = if is_water_bucket {
-                    &vanilla_fluids::WATER
-                } else {
-                    &vanilla_fluids::LAVA
-                };
-                let tick_delay = FLUID_BEHAVIORS
-                    .get_behavior(fluid_ref)
-                    .tick_delay(context.world);
-                context
-                    .world
-                    .schedule_fluid_tick_default(pos, fluid_ref, tick_delay);
-
                 play_empty_sound_and_event(context, pos, is_water_bucket);
 
                 return true;
@@ -286,6 +287,7 @@ fn use_filled_bucket(fluid_block: BlockRef, context: &mut UseItemContext) -> Int
 
     // Attempt Primary (with sneak check)
     if try_place_fluid(primary_pos, true) {
+        award_bucket_used(context);
         let result_stack = filled_bucket_success_stack(context);
         create_filled_result(context, result_stack, true);
         return InteractionResult::Success;
@@ -296,6 +298,7 @@ fn use_filled_bucket(fluid_block: BlockRef, context: &mut UseItemContext) -> Int
     // when the primary attempt fails, regardless of bucket type.
     let secondary_pos = direction.relative(clicked_pos);
     if try_place_fluid(secondary_pos, false) {
+        award_bucket_used(context);
         let result_stack = filled_bucket_success_stack(context);
         create_filled_result(context, result_stack, true);
         return InteractionResult::Success;
