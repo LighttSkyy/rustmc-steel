@@ -12,12 +12,14 @@ use glam::DVec3;
 
 use steel_macros::block_behavior;
 use steel_protocol::packets::game::SoundSource;
+use steel_registry::block_entity_type::BlockEntityTypeRef;
 use steel_registry::blocks::BlockRef;
 use steel_registry::blocks::block_state_ext::BlockStateExt;
 use steel_registry::blocks::properties::{
     BlockStateProperties, BoolProperty, ChestType, Direction, EnumProperty,
 };
 use steel_registry::sound_event::SoundEventRef;
+use steel_registry::stat::custom::CustomStatRef;
 use steel_registry::{vanilla_block_entity_types, vanilla_custom_stats};
 use steel_utils::{BlockPos, BlockStateId, Downcast as _, translations};
 use text_components::TextComponent;
@@ -33,7 +35,7 @@ use crate::inventory::container::Container;
 use crate::inventory::lock::{ContainerLockGuard, ContainerRef};
 use crate::inventory::menu::kinds::{ContainerLid, chest_with_lid, double_chest};
 use crate::player::Player;
-use crate::world::{LevelReader, ScheduledTickAccess, World};
+use crate::world::{LevelReader, ScheduledTickAccess, World, is_redstone_conductor};
 
 /// Which way the chest faces.
 const FACING: &EnumProperty<Direction> = &BlockStateProperties::HORIZONTAL_FACING;
@@ -50,6 +52,10 @@ pub struct ChestBlock {
     open_sound: SoundEventRef,
     #[json_arg(sound_events, json = "close_sound")]
     close_sound: SoundEventRef,
+    /// The block entity this chest creates. Trapped chests use their own.
+    block_entity_type: BlockEntityTypeRef,
+    /// The statistic opening this chest awards.
+    open_stat: CustomStatRef,
 }
 
 impl ChestBlock {
@@ -60,10 +66,33 @@ impl ChestBlock {
         open_sound: SoundEventRef,
         close_sound: SoundEventRef,
     ) -> Self {
+        Self::of_kind(
+            block,
+            open_sound,
+            close_sound,
+            &vanilla_block_entity_types::CHEST,
+            &vanilla_custom_stats::OPEN_CHEST,
+        )
+    }
+
+    /// Creates a chest behavior backed by a specific block entity and statistic.
+    ///
+    /// Vanilla reaches this through `ChestBlock`'s protected constructor; the
+    /// trapped chest is the only subclass that uses it.
+    #[must_use]
+    pub const fn of_kind(
+        block: BlockRef,
+        open_sound: SoundEventRef,
+        close_sound: SoundEventRef,
+        block_entity_type: BlockEntityTypeRef,
+        open_stat: CustomStatRef,
+    ) -> Self {
         Self {
             block,
             open_sound,
             close_sound,
+            block_entity_type,
+            open_stat,
         }
     }
 
@@ -215,6 +244,15 @@ fn sound_position(state: BlockStateId, pos: BlockPos) -> Option<DVec3> {
     Some(center)
 }
 
+/// Returns whether a chest at `pos` refuses to open.
+///
+/// Mirrors vanilla `ChestBlock.isChestBlockedAt`, minus the sitting-cat half:
+/// Steel has no cats yet.
+fn is_chest_blocked_at(world: &Arc<World>, pos: BlockPos) -> bool {
+    let above = pos.above();
+    is_redstone_conductor(world.as_ref(), world.get_block_state(above), above)
+}
+
 /// The lid of an open chest, single or double.
 ///
 /// Stands in for vanilla's `ContainerOpenersCounter`: it counts viewers per
@@ -338,6 +376,13 @@ impl BlockBehavior for ChestBlock {
         let [first, rest @ ..] = halves.as_slice() else {
             return InteractionResult::Pass;
         };
+        // Vanilla checks every half: a blocked partner keeps the pair shut.
+        if halves
+            .iter()
+            .any(|half| is_chest_blocked_at(world, half.pos))
+        {
+            return InteractionResult::Success;
+        }
 
         let lid: Arc<dyn ContainerLid> = Arc::new(ChestLid {
             world: Arc::downgrade(world),
@@ -383,11 +428,10 @@ impl BlockBehavior for ChestBlock {
             }
         }
 
-        player.award_custom_stat(&vanilla_custom_stats::OPEN_CHEST);
+        player.award_custom_stat(self.open_stat);
 
         // TODO: Anger nearby piglins (PiglinAi.angerNearbyPiglins).
-        // TODO: Refuse to open under a solid block or a sitting cat
-        //       (ChestBlock.isChestBlockedAt).
+        // TODO: A cat sitting on the chest should block it too, once Steel has cats.
 
         InteractionResult::Success
     }
@@ -414,7 +458,7 @@ impl BlockBehavior for ChestBlock {
         state: BlockStateId,
     ) -> BlockEntityCreation {
         BlockEntityCreation::from_registered_factory(BLOCK_ENTITIES.create(
-            &vanilla_block_entity_types::CHEST,
+            self.block_entity_type,
             level,
             pos,
             state,
