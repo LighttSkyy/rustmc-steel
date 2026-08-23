@@ -17,6 +17,7 @@ pub mod enchantment_generation;
 pub(crate) mod enchantment_helper;
 pub mod entity;
 pub mod fluid;
+pub mod fuel_values;
 pub mod inventory;
 pub mod level_data;
 pub mod permission;

@@ -132,6 +132,19 @@ impl RecipeRegistry {
         self.shapeless_recipes.iter().find(|r| &r.id == id).copied()
     }
 
+    /// Finds the furnace smelting recipe for `input`.
+    ///
+    /// A furnace needs the recipe itself, not just its result: the cooking time
+    /// drives the progress arrow and the experience is paid out when the result
+    /// is taken.
+    #[must_use]
+    pub fn find_smelting_recipe(&self, input: &ItemStack) -> Option<&'static SmeltingRecipe> {
+        self.smelting_recipes
+            .iter()
+            .find(|recipe| recipe.matches(input))
+            .copied()
+    }
+
     /// Finds the first furnace smelting result stack for `input`.
     #[must_use]
     pub fn find_smelting_result(
