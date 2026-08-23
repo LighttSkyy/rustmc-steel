@@ -6,12 +6,12 @@ use glam::DVec3;
 use simdnbt::borrow::NbtCompound as BorrowedNbtCompoundView;
 use simdnbt::owned::NbtCompound;
 use steel_macros::entity_behavior;
-use steel_protocol::packets::game::SoundSource;
+use steel_protocol::packets::game::{CGameEvent, GameEventType, SoundSource};
 use steel_registry::blocks::block_state_ext::BlockStateExt as _;
 use steel_registry::entity_type::EntityTypeRef;
 use steel_registry::item_stack::ItemStack;
 use steel_registry::vanilla_entity_data::ArrowEntityData;
-use steel_registry::{sound_events, vanilla_damage_types, vanilla_items};
+use steel_registry::{sound_events, vanilla_damage_types, vanilla_entities, vanilla_items};
 use steel_utils::BlockPos;
 use steel_utils::locks::SyncMutex;
 use steel_utils::{DowncastType, DowncastTypeKey};
@@ -326,6 +326,25 @@ impl ArrowEntity {
         target.push_impulse(DVec3::new(push.x, 0.1, push.z));
     }
 
+    /// Plays the shooter's hit marker for a hit on another player.
+    ///
+    /// Mirrors the `PLAY_ARROW_HIT_SOUND` game event vanilla sends only to the
+    /// shooting player, so nobody else hears their hits.
+    fn play_arrow_hit_sound_for_owner(&self, target: &SharedEntity, owner: Option<&dyn Entity>) {
+        let Some(owner) = owner.and_then(|owner| owner.as_player()) else {
+            return;
+        };
+
+        if target.as_ref().as_player().is_none() || self.is_silent() || target.id() == owner.id() {
+            return;
+        }
+
+        owner.send_packet(CGameEvent {
+            event: GameEventType::PlayArrowHitSound,
+            data: 0.0,
+        });
+    }
+
     /// Vanilla `AbstractArrow.tryPickup`.
     fn try_pickup(&self, player: &Arc<Player>) -> bool {
         let (pickup, mut pickup_item) = {
@@ -524,10 +543,14 @@ impl Projectile for ArrowEntity {
             living_owner.set_last_hurt_mob(Some(entity));
         }
 
+        // Endermen teleport away from arrows instead of catching fire or
+        // collecting shafts, so vanilla skips both for them.
+        let is_enderman = entity.entity_type() == &vanilla_entities::ENDERMAN;
+
         // A burning arrow sets its target alight, but only if the hit lands:
         // vanilla restores the previous fire on a failed hit.
         let fire_ticks_before_hit = entity.as_ref().remaining_fire_ticks();
-        if self.is_on_fire() {
+        if self.is_on_fire() && !is_enderman {
             let ignite_ticks = FIRE_ARROW_IGNITE_SECONDS * 20;
             if ignite_ticks > fire_ticks_before_hit {
                 entity.as_ref().set_remaining_fire_ticks(ignite_ticks);
@@ -547,11 +570,18 @@ impl Projectile for ArrowEntity {
             return;
         }
 
+        if is_enderman {
+            return;
+        }
+
         if let Some(living_target) = entity.as_ref().as_living_entity() {
+            // A piercing arrow passes through without leaving a shaft behind.
+            if pierce_level <= 0 {
+                living_target.set_arrow_count(living_target.arrow_count() + 1);
+            }
+
             self.do_knockback(living_target, &damage_source);
 
-            // TODO: Vanilla also bumps the target's arrow count so the shafts
-            // show on its model; Steel has no accessor for that synced field yet.
             let weapon = self.state.lock().fired_from_weapon.clone();
             if let Some(weapon) = weapon {
                 let post_attack_context = EnchantmentPostAttackContext::new(
@@ -567,6 +597,8 @@ impl Projectile for ArrowEntity {
                     &post_attack_context,
                 );
             }
+
+            self.play_arrow_hit_sound_for_owner(entity, owner.as_deref());
         }
 
         let pitch = 1.2 / (rand::random::<f32>() * 0.2 + 0.9);

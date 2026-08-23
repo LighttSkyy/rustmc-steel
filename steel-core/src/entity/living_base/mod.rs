@@ -649,6 +649,7 @@ struct LivingEntityState {
     active_item_use: Option<ActiveItemUseState>,
     no_jump_delay: i32,
     no_action_time: i32,
+    remove_arrow_time: i32,
 }
 
 impl LivingEntityState {
@@ -685,6 +686,7 @@ impl LivingEntityState {
             active_item_use: None,
             no_jump_delay: 0,
             no_action_time: 0,
+            remove_arrow_time: 0,
         }
     }
 
@@ -1319,6 +1321,23 @@ impl LivingEntityBase {
     #[must_use]
     pub fn is_in_post_impulse_grace_time(&self) -> bool {
         self.state.lock().current_impulse_context_reset_grace_time > 0
+    }
+
+    /// Counts down until one arrow shaft falls off this entity's model.
+    ///
+    /// Mirrors the arrow block of vanilla `LivingEntity.tick`: a fresh timer of
+    /// `20 * (30 - arrow_count)` ticks starts whenever the previous one ran out,
+    /// so the shafts drop off faster the more of them are stuck in.
+    ///
+    /// Returns whether one shaft is due to fall off now.
+    pub fn tick_remove_arrow_time(&self, arrow_count: i32) -> bool {
+        let mut state = self.state.lock();
+        if state.remove_arrow_time <= 0 {
+            state.remove_arrow_time = 20 * (30 - arrow_count);
+        }
+
+        state.remove_arrow_time -= 1;
+        state.remove_arrow_time <= 0
     }
 
     /// Decrements post-impulse grace once per living-entity tick.

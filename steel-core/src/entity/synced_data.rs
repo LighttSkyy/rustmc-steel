@@ -103,6 +103,12 @@ pub trait LivingEntitySyncedData: EntitySyncedData {
 
     /// Clears synchronized vanilla sleeping position.
     fn clear_sleeping_pos(&self);
+
+    /// Returns how many arrow shafts stick out of this entity's model.
+    fn arrow_count(&self) -> i32;
+
+    /// Sets how many arrow shafts stick out of this entity's model.
+    fn set_arrow_count(&self, arrow_count: i32);
 }
 
 impl<T> LivingEntitySyncedData for SyncMutex<T>
@@ -114,6 +120,14 @@ where
             .living_entity_mut()
             .sleeping_pos
             .set(Some(sleeping_pos));
+    }
+
+    fn arrow_count(&self) -> i32 {
+        *self.lock().living_entity().arrow_count.get()
+    }
+
+    fn set_arrow_count(&self, arrow_count: i32) {
+        self.lock().living_entity_mut().arrow_count.set(arrow_count);
     }
 
     fn clear_sleeping_pos(&self) {

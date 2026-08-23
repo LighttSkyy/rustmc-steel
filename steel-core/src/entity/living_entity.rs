@@ -1992,6 +1992,7 @@ pub trait LivingEntity: Entity {
         self.default_tick();
         self.living_base().decrement_invulnerable_time();
         self.tick_mob_effects();
+        self.tick_arrow_count();
         self.detect_equipment_updates();
 
         if self.is_dead_or_dying() {
@@ -2929,6 +2930,37 @@ pub trait LivingEntity: Entity {
     /// Returns synchronized data declared by vanilla `LivingEntity`.
     fn living_synced_data(&self) -> Option<&dyn LivingEntitySyncedData> {
         None
+    }
+
+    /// Returns how many arrow shafts stick out of this entity's model.
+    ///
+    /// Mirrors vanilla `LivingEntity.getArrowCount`.
+    fn arrow_count(&self) -> i32 {
+        self.living_synced_data()
+            .map_or(0, LivingEntitySyncedData::arrow_count)
+    }
+
+    /// Sets how many arrow shafts stick out of this entity's model.
+    ///
+    /// Mirrors vanilla `LivingEntity.setArrowCount`.
+    fn set_arrow_count(&self, arrow_count: i32) {
+        if let Some(entity_data) = self.living_synced_data() {
+            entity_data.set_arrow_count(arrow_count);
+        }
+    }
+
+    /// Drops one arrow shaft off the model once its timer runs out.
+    ///
+    /// Mirrors the arrow block of vanilla `LivingEntity.tick`.
+    fn tick_arrow_count(&self) {
+        let arrow_count = self.arrow_count();
+        if arrow_count <= 0 {
+            return;
+        }
+
+        if self.living_base().tick_remove_arrow_time(arrow_count) {
+            self.set_arrow_count(arrow_count - 1);
+        }
     }
 
     /// Starts sleeping at the given bed position.

@@ -170,6 +170,39 @@ fn play_client_information_dirties_changed_cosmetic_metadata_once() {
     assert!(player.pack_dirty_entity_data().is_none());
 }
 
+const LIVING_ARROW_COUNT_METADATA_INDEX: u8 = 12;
+const INT_ENTITY_DATA_SERIALIZER_ID: i32 = 1;
+
+#[test]
+fn arrow_shafts_sync_and_fall_off_on_the_vanilla_timer() {
+    let world = fresh_test_world("arrow_shaft_decay");
+    let player = test_player(world);
+    let _ = player.pack_dirty_entity_data();
+
+    player.set_arrow_count(3);
+    let Some(values) = player.pack_dirty_entity_data() else {
+        panic!("a stuck arrow should dirty the player's metadata");
+    };
+    let Some(arrow_count) = values
+        .iter()
+        .find(|value| value.index == LIVING_ARROW_COUNT_METADATA_INDEX)
+    else {
+        panic!("the arrow count should reach other clients as metadata");
+    };
+    assert_eq!(arrow_count.serializer_id, INT_ENTITY_DATA_SERIALIZER_ID);
+    assert!(matches!(arrow_count.value, EntityData::Int(3)));
+
+    // Vanilla's timer is `20 * (30 - count)` ticks, and it starts on the first
+    // tick after the arrow lands.
+    for _ in 0..(20 * (30 - 3) - 1) {
+        player.tick_arrow_count();
+    }
+    assert_eq!(player.arrow_count(), 3);
+
+    player.tick_arrow_count();
+    assert_eq!(player.arrow_count(), 2);
+}
+
 struct RecordingConnection {
     sent_packets: Arc<SyncMutex<Vec<EncodedPacket>>>,
     closed: AtomicBool,
