@@ -334,11 +334,19 @@ impl Player {
         );
         let enchanted_damage =
             enchantment_helper::modify_damage(&attacking_item, &enchantment_context, base_damage);
-        // TODO: Vanilla skips both scalings while the player is actively using the
-        // item in this very slot; wire that in once the used-item slot is queryable here.
-        let attack_strength_scale = self.attack_strength_scale(0.5);
-        let magic_boost = attack_strength_scale * (enchanted_damage - base_damage);
-        let base_damage = base_damage * Self::base_damage_scale_factor(attack_strength_scale);
+        let mut magic_boost = enchanted_damage - base_damage;
+        let mut base_damage = base_damage;
+        // Vanilla charges no cooldown penalty while the stabbing item is the one
+        // being used, so a raised weapon stabs at full strength.
+        let stabs_with_the_item_in_use = self
+            .living_base
+            .active_item_use()
+            .is_some_and(|active| active.hand() == InteractionHand::MainHand);
+        if !stabs_with_the_item_in_use {
+            let attack_strength_scale = self.attack_strength_scale(0.5);
+            magic_boost *= attack_strength_scale;
+            base_damage *= Self::base_damage_scale_factor(attack_strength_scale);
+        }
         let damage = base_damage + magic_boost;
         let old_health = entity
             .as_living_entity()
