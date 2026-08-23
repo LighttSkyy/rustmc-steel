@@ -10,7 +10,9 @@ mod inventory_menu;
 
 pub use anvil_menu::{AnvilKind, anvil};
 pub use basic_menu::BasicKind;
-pub use chest_menu::{ChestKind, chest};
+pub use chest_menu::{
+    ChestKind, ContainerLid, DoubleChestKind, chest, chest_with_lid, double_chest,
+};
 pub use crafting_menu::{CraftingKind, crafting};
 pub use enchantment_menu::{EnchantmentKind, enchantment};
 pub use furnace_menu::{FurnaceKind, furnace};

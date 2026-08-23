@@ -5,11 +5,24 @@
 //! - Slots `rows * 9` to `rows * 9 + 26`: Main inventory (27)
 //! - Slots `rows * 9 + 27` to `rows * 9 + 35`: Hotbar (9)
 
+use std::sync::Arc;
+
 use steel_registry::menu_type::MenuTypeRef;
 use steel_registry::vanilla_menu_types;
 
 use crate::inventory::prelude::*;
 use crate::player::player_inventory::PlayerInventory;
+
+/// Notified when a viewer opens or closes a container.
+///
+/// Stands in for vanilla's `ContainerOpenersCounter`, which drives the chest
+/// lid animation and the open/close sounds.
+pub trait ContainerLid: Send + Sync {
+    /// One more player is looking inside.
+    fn viewer_opened(&self);
+    /// One fewer player is looking inside.
+    fn viewer_closed(&self);
+}
 
 /// Builds a chest-like menu with `rows` rows of 9 slots plus the player inventory.
 ///
@@ -35,7 +48,62 @@ pub fn chest(
     builder.route(chest, player.all(), FillDirection::Backward);
     builder.route(player.all(), chest, FillDirection::Forward);
 
-    builder.build(ChestKind { container })
+    builder.build(ChestKind {
+        container,
+        lid: None,
+    })
+}
+
+/// Builds a three-row chest menu that also drives a lid.
+///
+/// # Panics
+/// Panics if the container has fewer than 27 slots.
+#[must_use]
+pub fn chest_with_lid(
+    inventory: Shared<PlayerInventory>,
+    container_id: u8,
+    container: impl Into<ContainerRef>,
+    lid: Arc<dyn ContainerLid>,
+) -> Menu {
+    let container = container.into();
+
+    let mut builder = MenuBuilder::new(&vanilla_menu_types::GENERIC_9X3, container_id);
+    let chest = builder.section(&container, 27);
+    let player = builder.player_inventory(&inventory);
+
+    builder.route(chest, player.all(), FillDirection::Backward);
+    builder.route(player.all(), chest, FillDirection::Forward);
+
+    builder.build(ChestKind {
+        container,
+        lid: Some(lid),
+    })
+}
+
+/// Builds the six-row menu a double chest opens.
+///
+/// Vanilla wraps the two halves in a `CompoundContainer`; Steel keeps them as
+/// two sections of the same menu, which locks and saves each half on its own.
+#[must_use]
+pub fn double_chest(
+    inventory: Shared<PlayerInventory>,
+    container_id: u8,
+    first: impl Into<ContainerRef>,
+    second: impl Into<ContainerRef>,
+    lid: Option<Arc<dyn ContainerLid>>,
+) -> Menu {
+    let first = first.into();
+    let second = second.into();
+
+    let mut builder = MenuBuilder::new(&vanilla_menu_types::GENERIC_9X6, container_id);
+    let top = builder.section(&first, 27);
+    let bottom = builder.section(&second, 27);
+    let player = builder.player_inventory(&inventory);
+
+    builder.route([top, bottom], player.all(), FillDirection::Backward);
+    builder.route(player.all(), [top, bottom], FillDirection::Forward);
+
+    builder.build(DoubleChestKind { first, second, lid })
 }
 
 /// Menu type for a chest of `rows` rows.
@@ -59,6 +127,8 @@ pub fn menu_type_for_rows(rows: usize) -> MenuTypeRef {
 pub struct ChestKind {
     /// The backing container.
     container: ContainerRef,
+    /// The lid to animate while this menu is open, if the container has one.
+    lid: Option<Arc<dyn ContainerLid>>,
 }
 
 // SAFETY: This Steel-owned key uniquely identifies the concrete menu kind
@@ -72,6 +142,64 @@ impl MenuKind for ChestKind {
     /// Returns true if the backing container is still valid for the player.
     fn still_valid(&self, _behavior: &MenuBehavior, player: &Player) -> bool {
         self.container.still_valid(player)
+    }
+
+    fn on_open(
+        &mut self,
+        _behavior: &mut MenuBehavior,
+        _guard: &mut ContainerLockGuard,
+        _player: &Player,
+    ) {
+        if let Some(lid) = &self.lid {
+            lid.viewer_opened();
+        }
+    }
+
+    fn removed(&mut self, _behavior: &mut MenuBehavior, _player: &Player) {
+        if let Some(lid) = &self.lid {
+            lid.viewer_closed();
+        }
+    }
+}
+
+/// Per-menu double-chest state: both halves, for the validity check.
+pub struct DoubleChestKind {
+    /// The half the player clicked, or the `right` half of the pair.
+    first: ContainerRef,
+    /// The other half.
+    second: ContainerRef,
+    /// The lid to animate while this menu is open, if the pair has one.
+    lid: Option<Arc<dyn ContainerLid>>,
+}
+
+// SAFETY: This Steel-owned key uniquely identifies the concrete menu kind
+// within the process.
+unsafe impl steel_utils::DowncastType for DoubleChestKind {
+    const TYPE_KEY: steel_utils::DowncastTypeKey =
+        steel_utils::DowncastTypeKey::new("steel:menu/double_chest");
+}
+
+impl MenuKind for DoubleChestKind {
+    /// A double chest stays open only while both halves do.
+    fn still_valid(&self, _behavior: &MenuBehavior, player: &Player) -> bool {
+        self.first.still_valid(player) && self.second.still_valid(player)
+    }
+
+    fn on_open(
+        &mut self,
+        _behavior: &mut MenuBehavior,
+        _guard: &mut ContainerLockGuard,
+        _player: &Player,
+    ) {
+        if let Some(lid) = &self.lid {
+            lid.viewer_opened();
+        }
+    }
+
+    fn removed(&mut self, _behavior: &mut MenuBehavior, _player: &Player) {
+        if let Some(lid) = &self.lid {
+            lid.viewer_closed();
+        }
     }
 }
 
